@@ -4,7 +4,7 @@
 
 *Base: `main` @ `f82dfa886a471502f8f5c762b0a47b7b65f5ba6b` (PR #83 merged). AM2 and erratum 1 line numbers below are that commit's. This PR inserts two lines into AM2 after AM2 `:5` (a blank line and the pointer), so on this PR's head every AM2 line from `:6` on is two lines lower than cited here. `PIN-madc-M3-A4-multi-seat-workspace.md` ("A4") is a DRAFT and is edited in place by this PR (README `:8-9`); A4 line numbers are this PR's head. Engine and launcher cites on `main` are `f82dfa8`'s (identical to `870c1f7e` for the lines cited). Builder code cites are **PR #82's code, not on `main`**, read at PR #82 head `f8150055de8866aee075653d6fc81de16682cd0c`. Not stacked on any other branch or PR.*
 
-*Rulings: none is made here. This erratum closes the carried debt D-736..D-743 (Clio, relayed, `needs-confirmation`; the Lows of Argus r9 and MADC Architect r9 on `130c1580`) when it merges; the deferral itself (D-735) is relayed and `needs-confirmation`. It applies D-745 (Founder ruling, Mike, 2026-11-28 4:24 PM ET, `needs-confirmation`) through erratum 1 and does not re-rule it. One architect acceptance is recorded in §5 (D-738), by Surface Architect, 2026-11-28.*
+*Rulings: Founder approval of the erratum 2 route (Mike, 2026-11-28, 8:44 PM ET): "I approve of Argus plan for erratum 2". No other ruling is made here. This erratum closes the carried debt D-736..D-743 (Clio, relayed, `needs-confirmation`; the Lows of Argus r9 and MADC Architect r9 on `130c1580`) when it merges; the deferral itself (D-735) is relayed and `needs-confirmation`. It applies D-745 (Founder ruling, Mike, 2026-11-28 4:24 PM ET, `needs-confirmation`) through erratum 1 and does not re-rule it. One architect acceptance is recorded in §5 (D-738), by Surface Architect, 2026-11-28.*
 
 ## 1. What this erratum fixes
 
@@ -190,7 +190,7 @@ Argus r9 (`ARGUS-r9-pr81-130c1580.md`) rated `130c1580` MERGE-READY on safety an
 
 | Item | Disposition |
 | --- | --- |
-| F1 (Medium): frozen AM2 edited in place | **Fixed** by the Architect under the frozen rule (AM2 `:3`; README `:5-7`), as in Argus's option (a); no waiver is sought. AM2 is reverted to `main` plus one `Amended by` pointer; the substance is in this file; the A4 in-place edits stay (A4 is a DRAFT; the PR body cites README `:8-9`). |
+| F1 (Medium): frozen AM2 edited in place | **Fixed** by the Architect under the frozen rule (AM2 `:3`; README `:5-7`), as in Argus's option (a); no waiver is sought. Founder approval of the erratum 2 route (Mike, 2026-11-28, 8:44 PM ET): "I approve of Argus plan for erratum 2". AM2 is reverted to `main` plus one `Amended by` pointer; the substance is in this file; the A4 in-place edits stay (A4 is a DRAFT; the PR body cites README `:8-9`). |
 | F2 (Medium): no last resort if the fallback spawn fails | **Fixed** in §3.4 item 3 (option A: non-blocking inline last resort), with a restated guarantee and (T-L13f). |
 | F3 (Low): stale r25 text | **Fixed.** The local path and the "PR body is not posted" / "not merged" wording are gone (r25 text now lives here and says the PR is open with its body posted); D-745 is in this file's dispositions and the A4 r25 entry; time labels give each commit's authored time; the erratum-alignment row is above; the A4 Revisions order is r23, r24, r25. |
 | F4 (Low): no superseded markers on the r24 inline-fallback text | **Fixed** in §7 (AM2 `:51`, `:1183`). |
