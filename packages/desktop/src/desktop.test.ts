@@ -18,6 +18,7 @@ import {
   ALLOWED_PILL_LABELS,
   acceptEngineEvent,
   acceptQuitRequest,
+  acceptShuttingDownRefusal,
   acceptTerminal,
   bindDesktopShell,
   classifyRpcError,
@@ -2952,7 +2953,8 @@ test("M3-A4 Slice 5 (10, 11, 12, 13, 14, 15): R5 defect guard, room/updated, aut
     "follow-up fires once even when first read failed",
   );
 
-  // (10) & (13): Starting-turn pane appears in getQuitTurns(), R5 defect guard does NOT call disconnect_engine.
+  // (10) & (13) / G-N6: Starting-turn pane appears in getQuitTurns() AND rendered quit dialog list;
+  // R5 defect guard does NOT call disconnect_engine.
   const p2 = ctrl.createDraftPane("r5");
   await ctrl.startThread(p2.paneId);
   await ctrl.startTurn("hi", [p1.paneId]); // p1 RUNNING
@@ -2962,6 +2964,98 @@ test("M3-A4 Slice 5 (10, 11, 12, 13, 14, 15): R5 defect guard, room/updated, aut
   assert.equal(ctrl.getConnectionState(), "CONNECTED");
   assert.equal(ctrl.getPanes().find((p) => p.paneId === p1.paneId)?.state, "running");
   assert.equal(ctrl.getQuitTurns().length, 1);
+
+  // G-N6: A pane in `starting-turn` (turn/start in flight, before reply) MUST be included in
+  // getQuitTurns() AND listed in #quit-dialog-list when quit is requested.
+  {
+    const { doc: qDoc } = createShellHarness();
+    let resolvePendingTurn: ((v: unknown) => void) | null = null;
+    const qCtrl = bindDesktopShell(qDoc, (cmd, args) => {
+      if (cmd === "connect_engine") {
+        return Promise.resolve({
+          socketPath: "/tmp/e.sock",
+          reusedExisting: false,
+          protocolVersion: PROTOCOL_VERSION,
+          serverName: "madc-engine",
+          serverVersion: "0.0.0",
+          coldStartMs: 2,
+          connectionEpoch: 41,
+        });
+      }
+      if (cmd === "quit_dialog_shown" || cmd === "ack_quit") {
+        return Promise.resolve({ accepted: true });
+      }
+      if (cmd === "rpc_request") {
+        if (args?.method === "room/inspect") {
+          return Promise.resolve({
+            room: {
+              home: "/h",
+              counts: { threads: 0, pass: 0, warn: 0, fail: 0, openDecisions: 0 },
+              threads: [],
+            },
+          });
+        }
+        if (args?.method === "thread/start") {
+          return Promise.resolve({
+            thread: {
+              id: "thr_starting_pane",
+              seatId: "starting-seat",
+              cwd: null,
+              createdAt: 1,
+              updatedAt: 1,
+              status: "idle",
+              preview: "",
+            },
+          });
+        }
+        if (args?.method === "session/read") {
+          return Promise.resolve({ threadId: "thr_starting_pane", chainOk: true, events: [] });
+        }
+        if (args?.method === "turn/start") {
+          return new Promise((res) => {
+            resolvePendingTurn = res;
+          });
+        }
+      }
+      return Promise.resolve({});
+    });
+    await qCtrl.connect();
+    const pStart = qCtrl.createDraftPane("starting-seat");
+    await qCtrl.startThread(pStart.paneId);
+    const startP = qCtrl.startTurn("in-flight prompt", [pStart.paneId]);
+    assert.equal(qCtrl.getPanes()[0]?.state, "starting-turn");
+    assert.equal(
+      qCtrl.getQuitTurns().length,
+      1,
+      "G-N6: starting-turn pane must be counted in getQuitTurns()",
+    );
+    assert.equal(qCtrl.getQuitTurns()[0]?.state, "starting-turn");
+    await qCtrl.handleQuitRequested({ epoch: 41, requestId: 7 });
+    assert.equal(qCtrl.getQuitState().dialogOpen, true);
+    assert.match(
+      qDoc.getElementById("quit-dialog-title").textContent ?? "",
+      /1 turn\(s\) running/,
+      "G-N6: quit dialog title must include starting-turn pane count",
+    );
+    assert.match(
+      qDoc.getElementById("quit-dialog-list").textContent ?? "",
+      /starting-seat.*thr_starting_pane.*pending/,
+      "G-N6: quit dialog list must display the starting-turn pane",
+    );
+    await qCtrl.ackQuit();
+    (resolvePendingTurn as ((v: unknown) => void) | null)?.({
+      turn: {
+        id: "turn_started_after",
+        threadId: "thr_starting_pane",
+        status: "inProgress",
+        items: [],
+        error: null,
+        startedAt: 50,
+        completedAt: null,
+      },
+    });
+    await startP;
+  }
 
   // (15) Follow-up suppressed if epoch ends mid-flight.
   readBehavior = "defer-post-start";
@@ -3277,12 +3371,45 @@ test("M3-A4 M-6 (J6) & L-9: failed streamed servedModel stays NO RECEIPT end-to-
   await ctrl.connect();
   const pane = ctrl.createDraftPane("daedalus");
   await ctrl.startThread(pane.paneId);
+
+  // N-3: An idle pane with NO turn (turnId: null) must ignore a stray completed servedModel
+  // item/completed event and stay ○ NO RECEIPT (shell.js:4046).
+  ctrl.handleEngineEvent({
+    epoch: 30,
+    seq: 1,
+    method: "item/completed",
+    params: {
+      threadId: "thr_j6",
+      turnId: "turn_stray",
+      item: {
+        id: "it_stray",
+        kind: "servedModel",
+        status: "completed",
+        requestedModel: "m",
+        servedModel: "stray-model-x",
+        backing: "anthropic",
+        providerId: "anthropic",
+        lane: "allowed-direct",
+        mode: "headless",
+        fallbackFrom: null,
+        vendorReported: true,
+      },
+    },
+  });
+  const idleGridText = doc.getElementById("panes-grid").textContent ?? "";
+  assert.match(idleGridText, /NO RECEIPT/, "N-3: idle pane must stay NO RECEIPT");
+  assert.doesNotMatch(
+    idleGridText,
+    /stray-model-x|UNVERIFIED|VERIFIED|live value not confirmed/,
+    "N-3: idle pane must ignore stray servedModel notification",
+  );
+
   await ctrl.startTurn("test prompt", [pane.paneId]);
 
   for (const [idx, badStatus] of (["failed", "inProgress"] as const).entries()) {
     ctrl.handleEngineEvent({
       epoch: 30,
-      seq: idx + 1,
+      seq: idx + 2,
       method: "item/completed",
       params: {
         threadId: "thr_j6",
@@ -3839,4 +3966,323 @@ test("M3-A4 §9 items 8, 13–24, 26–27: -32007 refusal, D-693 CSS, layout gri
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(ctrl.getQuitTurns().length, 0);
   assert.equal(turnPillForPane({ state: "interrupted" }).tone, "fail");
+});
+
+test("M3-A4 Erratum 2 (T-L11, T-L11b, D-738): stale-epoch refusal, CONNECTING refusal, and first-terminal-wins", async () => {
+  // 1. Pure acceptTerminal Rule 2 (CONNECTING): same-epoch second terminal does NOT overwrite
+  //    a reserved non-exit first terminal (first terminal wins, Erratum 2 §4-§5 / D-738).
+  const connectingBase = {
+    connectionState: "CONNECTING" as const,
+    disconnectPending: false,
+    boundEpoch: null,
+    terminalHandled: 0,
+    pendingTerminal: null,
+  };
+  const firstEof = acceptTerminal(connectingBase, {
+    epoch: 5,
+    params: { reason: "eof" },
+  });
+  assert.equal(firstEof.action, "pending-connecting");
+  assert.deepEqual(firstEof.nextState.pendingTerminal, { epoch: 5, reason: "eof" });
+
+  const secondExitSameEpoch = acceptTerminal(firstEof.nextState, {
+    epoch: 5,
+    params: { reason: "exit" },
+  });
+  assert.equal(secondExitSameEpoch.action, "pending-connecting");
+  assert.deepEqual(
+    secondExitSameEpoch.nextState.pendingTerminal,
+    { epoch: 5, reason: "eof" },
+    "T-L11b: same-epoch exit terminal must NOT overwrite reserved non-exit terminal",
+  );
+
+  // 2. Pure acceptShuttingDownRefusal: stale-epoch RPC refusal is ignored completely (T-L11),
+  //    even when terminalHandled is 0 (no prior terminal recorded).
+  const connectedEpoch10 = {
+    connectionState: "CONNECTED" as const,
+    disconnectPending: false,
+    boundEpoch: 10,
+    terminalHandled: 0,
+    pendingTerminal: null,
+  };
+  const staleRefusal = acceptShuttingDownRefusal(connectedEpoch10, 9, { isConnect: false });
+  assert.equal(staleRefusal.action, "ignore");
+  assert.equal(staleRefusal.nextState.terminalHandled, 0);
+  assert.equal(staleRefusal.settleQuit, false);
+  assert.equal(staleRefusal.markEnded, false);
+  assert.equal(staleRefusal.startDisconnect, false);
+
+  // Matching epoch RPC refusal maps to exit terminal (no FAILED, no disconnect).
+  const matchRefusal = acceptShuttingDownRefusal(connectedEpoch10, 10, { isConnect: false });
+  assert.equal(matchRefusal.action, "exit");
+  assert.equal(matchRefusal.nextState.terminalHandled, 10);
+  assert.equal(matchRefusal.nextConnectionState, "CONNECTED");
+  assert.equal(matchRefusal.settleQuit, true);
+  assert.equal(matchRefusal.markEnded, true);
+  assert.equal(matchRefusal.startDisconnect, false);
+
+  // Already-handled epoch (e.g. non-exit terminal already handled for epoch 10): first terminal wins (T-L11b).
+  const afterNonExit = acceptShuttingDownRefusal(
+    {
+      connectionState: "FAILED" as const,
+      disconnectPending: false,
+      boundEpoch: 10,
+      terminalHandled: 10,
+      pendingTerminal: null,
+    },
+    10,
+    { isConnect: false },
+  );
+  assert.equal(afterNonExit.action, "ignore");
+  assert.equal(afterNonExit.startDisconnect, false);
+
+  // Pure connect_engine refusal while CONNECTING:
+  // (a) No reserved terminal -> exit path (no FAILED, no disconnect_engine).
+  const connShuttingDown = acceptShuttingDownRefusal(connectingBase, null, { isConnect: true });
+  assert.equal(connShuttingDown.action, "exit");
+  assert.equal(connShuttingDown.nextConnectionState, "CONNECTING");
+  assert.equal(connShuttingDown.startDisconnect, false);
+
+  // (b) Reserved non-exit terminal in pendingTerminal -> first terminal wins (AM2 §4.3 failure path,
+  //     no second terminal from the refusal, T-L11b).
+  const connReservedEof = acceptShuttingDownRefusal(firstEof.nextState, null, { isConnect: true });
+  assert.equal(connReservedEof.action, "reserved-fail");
+  assert.equal(connReservedEof.reason, "eof");
+  assert.equal(connReservedEof.nextState.terminalHandled, 5);
+  assert.equal(connReservedEof.nextConnectionState, "FAILED");
+  assert.equal(connReservedEof.startDisconnect, true);
+
+  // 3. End-to-end: stale-epoch RPC "desktop shutting down" refusal does NOT affect new epoch (T-L11).
+  {
+    const { doc } = createShellHarness();
+    let connectCount = 0;
+    let rejectsOldRead: ((e: unknown) => void) | null = null;
+    let disconnects = 0;
+    let roomInspects = 0;
+    const ctrl = bindDesktopShell(
+      doc,
+      (cmd, args) => {
+        if (cmd === "connect_engine") {
+          connectCount += 1;
+          return Promise.resolve({
+            protocolVersion: EXPECTED_PROTOCOL_VERSION,
+            connectionEpoch: 10 + connectCount,
+            reusedExisting: false,
+            serverName: "madc-engine",
+            serverVersion: "0.1.0",
+            socketPath: "/tmp/madc-e2-stale.sock",
+            coldStartMs: 1,
+          });
+        }
+        if (cmd === "disconnect_engine") {
+          disconnects += 1;
+          return Promise.resolve(null);
+        }
+        if (cmd === "rpc_request") {
+          const method = String(args?.method ?? "");
+          if (method === "room/inspect") {
+            roomInspects += 1;
+            return Promise.resolve({
+              room: {
+                home: "/tmp",
+                counts: { threads: 1, pass: 0, warn: 0, fail: 0, openDecisions: 0 },
+                threads: [{ id: "thr_s1", seatId: "daedalus", turns: 0, verdict: "PASS" }],
+              },
+            });
+          }
+          if (method === "session/read" && connectCount === 1) {
+            return new Promise((_res, rej) => {
+              rejectsOldRead = rej;
+            });
+          }
+          if (method === "session/read") {
+            return Promise.resolve({ thread: { id: "thr_s1", turns: [] } });
+          }
+        }
+        return Promise.resolve({});
+      },
+      { platform: "darwin", viewportWidth: 1440 },
+    );
+
+    await ctrl.connect(); // epoch 11
+    const staleReadPromise = ctrl.selectThread("thr_s1");
+    await ctrl.disconnect();
+    await ctrl.connect(); // epoch 12
+    assert.equal(ctrl.getConnectionState(), "CONNECTED");
+    const disconnectsBefore = disconnects;
+
+    // Now the stale epoch-11 RPC rejects with exact "desktop shutting down".
+    (rejectsOldRead as ((e: unknown) => void) | null)?.("desktop shutting down");
+    await staleReadPromise;
+
+    assert.equal(ctrl.getConnectionState(), "CONNECTED");
+    assert.equal(disconnects, disconnectsBefore, "stale-epoch refusal must not trigger disconnect");
+    // A subsequent room/inspect on epoch 12 still runs cleanly (exitStartedSeen was NOT poisoned).
+    const beforeInspect = roomInspects;
+    await ctrl.inspectRoom();
+    assert.equal(roomInspects, beforeInspect + 1);
+  }
+
+  // 4. End-to-end: connect_engine "desktop shutting down" while CONNECTING -> NO FAILED, NO disconnect (T-L11).
+  {
+    const { doc } = createShellHarness();
+    let disconnects = 0;
+    let rejectConnect: ((e: unknown) => void) | null = null;
+    const ctrl = bindDesktopShell(
+      doc,
+      (cmd) => {
+        if (cmd === "connect_engine") {
+          return new Promise((_res, rej) => {
+            rejectConnect = rej;
+          });
+        }
+        if (cmd === "disconnect_engine") {
+          disconnects += 1;
+          return Promise.resolve(null);
+        }
+        return Promise.resolve({});
+      },
+      { platform: "darwin", viewportWidth: 1440 },
+    );
+
+    const pConn = ctrl.connect();
+    assert.equal(ctrl.getConnectionState(), "CONNECTING");
+    (rejectConnect as ((e: unknown) => void) | null)?.("desktop shutting down");
+    await pConn;
+
+    assert.notEqual(
+      ctrl.getConnectionState(),
+      "FAILED",
+      "T-L11: connect_engine 'desktop shutting down' while CONNECTING must NOT enter FAILED",
+    );
+    assert.equal(
+      disconnects,
+      0,
+      "T-L11: connect_engine 'desktop shutting down' while CONNECTING must NOT call disconnect_engine",
+    );
+  }
+
+  // 5. End-to-end (T-L11b, D-738): reserved non-exit terminal while CONNECTING + connect_engine
+  //    "desktop shutting down" refusal -> first terminal wins (1 FAILED, 1 disconnect, no 2nd terminal).
+  {
+    const { doc, byId } = createShellHarness();
+    let disconnects = 0;
+    let rejectConnect: ((e: unknown) => void) | null = null;
+    const ctrl = bindDesktopShell(
+      doc,
+      (cmd) => {
+        if (cmd === "connect_engine") {
+          return new Promise((_res, rej) => {
+            rejectConnect = rej;
+          });
+        }
+        if (cmd === "disconnect_engine") {
+          disconnects += 1;
+          return Promise.resolve(null);
+        }
+        return Promise.resolve({});
+      },
+      { platform: "darwin", viewportWidth: 1440 },
+    );
+
+    const pConn = ctrl.connect();
+    assert.equal(ctrl.getConnectionState(), "CONNECTING");
+    // Reserved non-exit terminal arrives for connecting epoch 15.
+    ctrl.handleEngineEvent({
+      epoch: 15,
+      seq: 1,
+      method: "madc/transport-closed",
+      params: { reason: "eof" },
+    });
+    // Then connect_engine rejects with "desktop shutting down".
+    (rejectConnect as ((e: unknown) => void) | null)?.("desktop shutting down");
+    await pConn;
+
+    assert.equal(
+      ctrl.getConnectionState(),
+      "FAILED",
+      "T-L11b: reserved non-exit first terminal must still take its AM2 §4.3 failure path",
+    );
+    assert.match(byId.get("output")?.textContent ?? "", /eof/);
+    assert.equal(
+      disconnects,
+      1,
+      "T-L11b: exactly 1 disconnect_engine for the first non-exit terminal (refusal adds none)",
+    );
+
+    // A later exit terminal for epoch 15 is ignored (no second terminal, no second disconnect).
+    ctrl.handleEngineEvent({
+      epoch: 15,
+      seq: 2,
+      method: "madc/transport-closed",
+      params: { reason: "exit" },
+    });
+    assert.equal(disconnects, 1);
+  }
+
+  // 6. End-to-end (T-L11b): non-exit terminal while CONNECTED + later "desktop shutting down"
+  //    refusal on in-flight RPC -> first terminal stands, refusal adds no 2nd FAILED / disconnect.
+  {
+    const { doc } = createShellHarness();
+    let disconnects = 0;
+    let rejectInFlight: ((e: unknown) => void) | null = null;
+    const ctrl = bindDesktopShell(
+      doc,
+      (cmd, args) => {
+        if (cmd === "connect_engine") {
+          return Promise.resolve({
+            protocolVersion: EXPECTED_PROTOCOL_VERSION,
+            connectionEpoch: 20,
+            reusedExisting: false,
+            serverName: "madc-engine",
+            serverVersion: "0.1.0",
+            socketPath: "/tmp/madc-e2-tl11b.sock",
+            coldStartMs: 1,
+          });
+        }
+        if (cmd === "disconnect_engine") {
+          disconnects += 1;
+          return Promise.resolve(null);
+        }
+        if (cmd === "rpc_request") {
+          const method = String(args?.method ?? "");
+          if (method === "room/inspect") {
+            return Promise.resolve({
+              room: {
+                home: "/tmp",
+                counts: { threads: 1, pass: 0, warn: 0, fail: 0, openDecisions: 0 },
+                threads: [{ id: "thr_c1", seatId: "daedalus", turns: 0, verdict: "PASS" }],
+              },
+            });
+          }
+          if (method === "session/read") {
+            return new Promise((_res, rej) => {
+              rejectInFlight = rej;
+            });
+          }
+        }
+        return Promise.resolve({});
+      },
+      { platform: "darwin", viewportWidth: 1440 },
+    );
+
+    await ctrl.connect();
+    const pRead = ctrl.selectThread("thr_c1");
+    // First terminal is non-exit ("eof").
+    ctrl.handleEngineEvent({
+      epoch: 20,
+      seq: 1,
+      method: "madc/transport-closed",
+      params: { reason: "eof" },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(ctrl.getConnectionState(), "FAILED");
+    assert.equal(disconnects, 1);
+
+    // Later "desktop shutting down" refusal on the in-flight RPC adds no second terminal/disconnect.
+    (rejectInFlight as ((e: unknown) => void) | null)?.("desktop shutting down");
+    await pRead;
+    assert.equal(ctrl.getConnectionState(), "FAILED");
+    assert.equal(disconnects, 1);
+  }
 });

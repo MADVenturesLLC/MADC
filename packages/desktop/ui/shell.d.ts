@@ -153,6 +153,23 @@ export type TerminalAcceptanceResult = {
   readonly startDisconnect: boolean;
 };
 
+export type ShuttingDownRefusalResult = {
+  readonly action:
+    | "ignore"
+    | "pending-connecting"
+    | "exit"
+    | "fail"
+    | "disconnecting"
+    | "mark-handled"
+    | "reserved-fail";
+  readonly reason: TransportClosedReason | null;
+  readonly nextState: TerminalAcceptanceState;
+  readonly settleQuit: boolean;
+  readonly markEnded: boolean;
+  readonly nextConnectionState: DesktopConnectionState;
+  readonly startDisconnect: boolean;
+};
+
 export type ConnectTerminalResolution = {
   readonly matched: boolean;
   readonly reason: TransportClosedReason | null;
@@ -279,6 +296,12 @@ export function acceptTerminal(
       }
     | unknown,
 ): TerminalAcceptanceResult;
+
+export function acceptShuttingDownRefusal(
+  state: TerminalAcceptanceState,
+  reqBoundEpoch: number | null | undefined,
+  opts?: { readonly isConnect?: boolean },
+): ShuttingDownRefusalResult;
 
 export function resolveConnectTerminal(
   state: TerminalAcceptanceState,

@@ -544,12 +544,13 @@ export function acceptTerminal(state, ev) {
     };
   }
 
-  // Rule 2: CONNECTING handoff — latch highest non-stale terminal without binding early.
+  // Rule 2: CONNECTING handoff — latch non-stale terminal without binding early;
+  // for the same epoch, first terminal wins (Erratum 2 §4-§5, D-738).
   if (state.connectionState === "CONNECTING") {
     if (state.boundEpoch === null || evEpoch >= state.boundEpoch) {
       const existing = state.pendingTerminal ?? null;
       const pendingTerminal =
-        existing !== null && existing.epoch > evEpoch ? existing : { epoch: evEpoch, reason };
+        existing !== null && existing.epoch >= evEpoch ? existing : { epoch: evEpoch, reason };
       return {
         action: "pending-connecting",
         nextState: { ...state, pendingTerminal },
@@ -634,6 +635,106 @@ export function acceptTerminal(state, ev) {
     markEnded: false,
     nextConnectionState: state.connectionState,
     startDisconnect: false,
+  };
+}
+
+/**
+ * Pure `"desktop shutting down"` refusal mapper per Erratum 2 §4–§5 (D-738, T-L11, T-L11b).
+ * - For `rpc_request` (`isConnect === false`): maps to `boundEpoch`'s `exit` terminal ONLY when
+ *   `reqBoundEpoch === state.boundEpoch`; stale-epoch refusals are ignored. If a terminal for that
+ *   epoch was already handled (`reqBoundEpoch <= terminalHandled`), first terminal wins (ignore).
+ * - For `connect_engine` while `CONNECTING` (`isConnect === true`): if a reserved non-`exit`
+ *   terminal already exists in `pendingTerminal`, first terminal wins (take its AM2 §4.3 failure
+ *   path, no second terminal); otherwise map to the `exit` path with no `FAILED` and no disconnect.
+ */
+export function acceptShuttingDownRefusal(state, reqBoundEpoch, { isConnect = false } = {}) {
+  if (isConnect) {
+    if (state.connectionState !== "CONNECTING") {
+      return {
+        action: "ignore",
+        reason: null,
+        nextState: state,
+        settleQuit: false,
+        markEnded: false,
+        nextConnectionState: state.connectionState,
+        startDisconnect: false,
+      };
+    }
+    const reserved = state.pendingTerminal ?? null;
+    if (reserved !== null && reserved.reason !== "exit") {
+      if (reserved.epoch <= (state.terminalHandled ?? 0)) {
+        return {
+          action: "ignore",
+          reason: null,
+          nextState: { ...state, pendingTerminal: null },
+          settleQuit: false,
+          markEnded: false,
+          nextConnectionState: state.connectionState,
+          startDisconnect: false,
+        };
+      }
+      return {
+        action: "reserved-fail",
+        reason: reserved.reason,
+        nextState: {
+          ...state,
+          boundEpoch: reserved.epoch,
+          terminalHandled: reserved.epoch,
+          pendingTerminal: null,
+          connectionState: "FAILED",
+        },
+        settleQuit: true,
+        markEnded: true,
+        nextConnectionState: "FAILED",
+        startDisconnect: true,
+      };
+    }
+    const handled =
+      reserved !== null
+        ? Math.max(state.terminalHandled ?? 0, reserved.epoch)
+        : (state.terminalHandled ?? 0);
+    return {
+      action: "exit",
+      reason: "exit",
+      nextState: {
+        ...state,
+        terminalHandled: handled,
+        pendingTerminal: null,
+      },
+      settleQuit: true,
+      markEnded: true,
+      nextConnectionState: state.connectionState,
+      startDisconnect: false,
+    };
+  }
+
+  // rpc_request path: reqBoundEpoch MUST match boundEpoch (A3 N5; stale-epoch refusal ignored).
+  if (
+    state.connectionState === "CONNECTING" ||
+    typeof reqBoundEpoch !== "number" ||
+    !Number.isInteger(reqBoundEpoch) ||
+    reqBoundEpoch < 1 ||
+    state.boundEpoch === null ||
+    reqBoundEpoch !== state.boundEpoch
+  ) {
+    return {
+      action: "ignore",
+      reason: null,
+      nextState: state,
+      settleQuit: false,
+      markEnded: false,
+      nextConnectionState: state.connectionState,
+      startDisconnect: false,
+    };
+  }
+
+  const decision = acceptTerminal(state, {
+    epoch: reqBoundEpoch,
+    params: { reason: "exit" },
+  });
+  return {
+    ...decision,
+    reason: decision.action === "exit" ? "exit" : null,
   };
 }
 
@@ -2704,19 +2805,32 @@ export function bindDesktopShell(doc, invokeFn = invokeTauri, env = {}) {
     return decision;
   }
 
-  function applySynthesizedExitTerminal(reqEpoch) {
+  function applySynthesizedExitTerminal(reqBoundEpoch) {
+    const decision = acceptShuttingDownRefusal(
+      {
+        connectionState,
+        disconnectPending: disconnectPending !== null,
+        boundEpoch,
+        terminalHandled,
+        pendingTerminal,
+      },
+      reqBoundEpoch,
+      { isConnect: false },
+    );
+    terminalHandled = decision.nextState.terminalHandled;
+    pendingTerminal = decision.nextState.pendingTerminal;
+    if (decision.action !== "exit") {
+      return;
+    }
     exitStartedSeen = true;
-    const ep = typeof reqEpoch === "number" && reqEpoch >= 1 ? reqEpoch : boundEpoch;
-    if (ep !== null) {
-      applyTerminalResult({
-        epoch: ep,
-        method: "madc/transport-closed",
-        params: { reason: "exit" },
-      });
-    } else {
+    if (decision.settleQuit) {
       settleQuitState();
+    }
+    if (decision.markEnded) {
       markEpochEndedOnPanes();
     }
+    renderConnectionChrome();
+    if (paletteOpen) renderPalette();
   }
 
   async function runRoomInspect() {
@@ -3050,6 +3164,41 @@ export function bindDesktopShell(doc, invokeFn = invokeTauri, env = {}) {
         renderConnectionChrome();
         await runRoomInspect();
       } catch (err) {
+        const rpcCls = classifyRpcError(err);
+        if (rpcCls.kind === "shutting-down") {
+          const decision = acceptShuttingDownRefusal(
+            {
+              connectionState,
+              disconnectPending: disconnectPending !== null,
+              boundEpoch,
+              terminalHandled,
+              pendingTerminal,
+            },
+            null,
+            { isConnect: true },
+          );
+          boundEpoch = decision.nextState.boundEpoch;
+          terminalHandled = decision.nextState.terminalHandled;
+          pendingTerminal = decision.nextState.pendingTerminal;
+          if (decision.action === "reserved-fail") {
+            settleQuitState();
+            markEpochEndedOnPanes();
+            connectionState = "FAILED";
+            outputEl.textContent = sanitizeEngineText(
+              `engine connection closed: ${decision.reason ?? "transport-closed"}`,
+            );
+            renderConnectionChrome();
+            if (decision.startDisconnect) {
+              await startDisconnect("FAILED");
+            }
+          } else if (decision.action === "exit") {
+            exitStartedSeen = true;
+            settleQuitState();
+            markEpochEndedOnPanes();
+            renderConnectionChrome();
+          }
+          return;
+        }
         pendingTerminal = null;
         const classified = classifyConnectError(err, platform);
         outputEl.textContent = sanitizeEngineText(classified.raw);

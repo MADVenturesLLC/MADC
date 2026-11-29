@@ -20,6 +20,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
@@ -40,9 +42,6 @@ pub const QUIT_SHOWN_ACK_BOUND: Duration = Duration::from_secs(3);
 pub const QUIT_FALLBACK_TTL: Duration = Duration::from_secs(30);
 pub const MAX_CWD_BYTES: usize = 4096;
 pub const MAX_TURN_INPUT_BYTES: usize = 65_536;
-/// Maximum distinct `(turn_id, kind)` notifications buffered per thread while a single `turn/start`
-/// reply is pending (`AM2 §6.1` / C2). Newest distinct entries past this cap are dropped and counted.
-pub const MAX_BUFFERED_TURN_EVENTS_PER_START: usize = 16;
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 static NEXT_QUIT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -1953,6 +1952,9 @@ struct SpawnedServe {
     stderr_done: Option<mpsc::Receiver<()>>,
     stderr_thread: Option<thread::JoinHandle<()>>,
     initialized: bool,
+    /// Set by the Erratum 2 §3.4 Tier 3 non-blocking inline last resort after `kill_once()` so
+    /// dropping `SpawnedServe` does not enter `try_wait_status()` or `stop()` on the calling thread.
+    skip_drop_stop: bool,
 }
 
 impl SpawnedServe {
@@ -1997,25 +1999,51 @@ impl SpawnedServe {
         } else {
             uninitialized_grace
         };
-        self.stop_with_deadline(Instant::now() + grace)
+        self.stop_with_deadline_hooks(Instant::now() + grace, None)
     }
 
-    fn stop_with_deadline(&mut self, deadline: Instant) -> Option<ExitStatus> {
+    fn stop_with_deadline_hooks(
+        &mut self,
+        deadline: Instant,
+        hooks: Option<&TestStopHooks>,
+    ) -> Option<ExitStatus> {
+        let now = || {
+            hooks
+                .and_then(|h| h.now_fn.as_ref())
+                .map(|f| f())
+                .unwrap_or_else(Instant::now)
+        };
         let grace = if self.initialized {
             INITIALIZED_KILL_GRACE
         } else {
             UNINITIALIZED_KILL_GRACE
         };
-        let effective_deadline = deadline.min(Instant::now() + grace);
+        let effective_deadline = deadline.min(now() + grace);
         if self.initialized {
             // Close stdin (EOF) first (§5 & §4 Windows).
             drop(self.stdin.take());
-            while Instant::now() < effective_deadline {
+            while now() < effective_deadline {
+                // Lock is held ONLY inside try_wait() and released before any hook or sleep
+                // (Erratum 2 §3.3, §9 / r28 L6).
                 if let Some(status) = self.child.try_wait() {
                     return Some(status);
                 }
-                thread::sleep(Duration::from_millis(20));
+                if let Some(cb) = hooks.and_then(|h| h.on_grace_poll_or_sleep.as_ref()) {
+                    cb();
+                }
+                if let Some(cb) = hooks.and_then(|h| h.on_poll_iter.as_ref()) {
+                    cb();
+                    if now() >= effective_deadline {
+                        break;
+                    }
+                }
+                let rem = effective_deadline.saturating_duration_since(now());
+                if rem.is_zero() {
+                    break;
+                }
+                thread::sleep(rem.min(Duration::from_millis(20)));
             }
+            // Stop thread owns `deadline` (Erratum 2 §3.3): issues kill() itself at expiry + reaps.
             self.child.kill_once();
             self.child.reap_bounded(Duration::from_secs(2))
         } else {
@@ -2023,12 +2051,25 @@ impl SpawnedServe {
             drop(self.stdin.take());
             #[cfg(unix)]
             self.child.send_sigterm_if_alive();
-            while Instant::now() < effective_deadline {
+            while now() < effective_deadline {
                 if let Some(status) = self.child.try_wait() {
                     drop(self.stdin.take());
                     return Some(status);
                 }
-                thread::sleep(Duration::from_millis(20));
+                if let Some(cb) = hooks.and_then(|h| h.on_grace_poll_or_sleep.as_ref()) {
+                    cb();
+                }
+                if let Some(cb) = hooks.and_then(|h| h.on_poll_iter.as_ref()) {
+                    cb();
+                    if now() >= effective_deadline {
+                        break;
+                    }
+                }
+                let rem = effective_deadline.saturating_duration_since(now());
+                if rem.is_zero() {
+                    break;
+                }
+                thread::sleep(rem.min(Duration::from_millis(20)));
             }
             self.child.kill_once();
             let status = self.child.reap_bounded(Duration::from_secs(2));
@@ -2040,7 +2081,7 @@ impl SpawnedServe {
 
 impl Drop for SpawnedServe {
     fn drop(&mut self) {
-        if self.try_wait_status().is_none() {
+        if !self.skip_drop_stop && self.try_wait_status().is_none() {
             let _ = self.stop();
         }
     }
@@ -2103,6 +2144,16 @@ struct PendingRpc {
     reply_tx: mpsc::SyncSender<Result<Value, String>>,
 }
 
+/// Bounded pre-id notification buffer entry per pending `turn/start` (`Erratum 2 §6`).
+/// Keyed by that start's JSON-RPC request `id`; holds at most one `turn_id` and its flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreIdTurnBufferEntry {
+    pub thread_id: String,
+    pub turn_id: Option<String>,
+    pub started: bool,
+    pub completed: bool,
+}
+
 pub struct ClientOwner {
     pub phase: LifecyclePhase,
     pub epoch: u64,
@@ -2113,13 +2164,12 @@ pub struct ClientOwner {
     pub discarded_notification_count: u64,
     pub emitted_event_count: u64,
     drop_limiter: DropRateLimiter,
-    // AM2 §6.1 / L9 close guard (counts only turns admitted on this connection)
+    // AM2 §6.1 / L9 / Erratum 2 §6 close guard (counts only turns admitted on this connection)
     pub pending_starts: HashMap<String, usize>,
     pub pending_starts_total: usize,
     pub in_flight_turn_ids: HashMap<String, String>,
     pub admitted_turn_ids: HashSet<String>,
-    pub buffered_turn_events: HashMap<String, Vec<(String, &'static str)>>,
-    pub dropped_buffered_turn_events: u64,
+    pub pre_id_buffers: HashMap<u64, PreIdTurnBufferEntry>,
     // AM2 §6.1 / L10 quit request & fallback mark
     pub quit_record: Option<QuitRecord>,
     pub quit_fallback_set_at: Option<Instant>,
@@ -2141,8 +2191,7 @@ impl ClientOwner {
             pending_starts_total: 0,
             in_flight_turn_ids: HashMap::new(),
             admitted_turn_ids: HashSet::new(),
-            buffered_turn_events: HashMap::new(),
-            dropped_buffered_turn_events: 0,
+            pre_id_buffers: HashMap::new(),
             quit_record: None,
             quit_fallback_set_at: None,
         }
@@ -2150,6 +2199,20 @@ impl ClientOwner {
 
     pub fn guard_count(&self) -> usize {
         self.pending_starts_total + self.in_flight_turn_ids.len()
+    }
+
+    pub fn register_pending_turn_start(&mut self, req_id: u64, thread_id: &str) {
+        *self.pending_starts.entry(thread_id.to_string()).or_insert(0) += 1;
+        self.pending_starts_total += 1;
+        self.pre_id_buffers.insert(
+            req_id,
+            PreIdTurnBufferEntry {
+                thread_id: thread_id.to_string(),
+                turn_id: None,
+                started: false,
+                completed: false,
+            },
+        );
     }
 
     fn fail_pending_and_reset_guard(&mut self) {
@@ -2163,7 +2226,7 @@ impl ClientOwner {
         self.pending_starts_total = 0;
         self.in_flight_turn_ids.clear();
         self.admitted_turn_ids.clear();
-        self.buffered_turn_events.clear();
+        self.pre_id_buffers.clear();
         self.quit_record = None;
         self.quit_fallback_set_at = None;
     }
@@ -2338,67 +2401,98 @@ impl ClientOwner {
         }
     }
 
-    /// Track `turn/started` or `turn/completed` notifications in close guard (`L9`, §6.1 item 1, C2).
-    pub fn observe_turn_notification(&mut self, method: &str, params: &Value) {
+    /// Track `turn/started` or `turn/completed` notifications in close guard (`L9`, `Erratum 2 §6`).
+    /// Returns `Err` (F2 `invalid-frame`) if an associated pending-start entry already holds a
+    /// different `turn.id` (overflow rule, `Erratum 2 §6` item 4).
+    pub fn observe_turn_notification(
+        &mut self,
+        method: &str,
+        params: &Value,
+    ) -> Result<(), String> {
         if !matches!(self.phase, LifecyclePhase::Open) {
-            return;
+            return Ok(());
         }
         let Some(turn) = params.get("turn").and_then(|v| v.as_object()) else {
-            return;
+            return Ok(());
         };
         let Some(turn_id) = turn.get("id").and_then(|v| v.as_str()) else {
-            return;
+            return Ok(());
         };
         let Some(thread_id) = turn.get("threadId").and_then(|v| v.as_str()) else {
-            return;
+            return Ok(());
         };
         match method {
             "turn/started" => {
-                if self.in_flight_turn_ids.contains_key(turn_id) {
-                    return;
+                if self.in_flight_turn_ids.contains_key(turn_id)
+                    || self.admitted_turn_ids.contains(turn_id)
+                {
+                    return Ok(());
                 }
                 if self.pending_starts.get(thread_id).copied().unwrap_or(0) == 1 {
-                    let buf = self
-                        .buffered_turn_events
-                        .entry(thread_id.to_string())
-                        .or_default();
-                    let entry = (turn_id.to_string(), "started");
-                    if !buf.contains(&entry) {
-                        if buf.len() >= MAX_BUFFERED_TURN_EVENTS_PER_START {
-                            self.dropped_buffered_turn_events += 1;
-                        } else {
-                            buf.push(entry);
+                    if let Some(entry) = self
+                        .pre_id_buffers
+                        .values_mut()
+                        .find(|e| e.thread_id == thread_id)
+                    {
+                        match entry.turn_id.as_deref() {
+                            None => {
+                                entry.turn_id = Some(turn_id.to_string());
+                                entry.started = true;
+                            }
+                            Some(existing) if existing == turn_id => {
+                                entry.started = true;
+                            }
+                            Some(existing) => {
+                                return Err(format!(
+                                    "invalid-frame: pre-id buffer overflow for thread {thread_id}: already holds {existing}, got {turn_id}"
+                                ));
+                            }
                         }
                     }
                 }
+                Ok(())
             }
             "turn/completed" => {
                 if self.in_flight_turn_ids.remove(turn_id).is_some() {
-                    return;
+                    return Ok(());
+                }
+                if self.admitted_turn_ids.contains(turn_id) {
+                    return Ok(());
                 }
                 if self.pending_starts.get(thread_id).copied().unwrap_or(0) == 1 {
-                    let buf = self
-                        .buffered_turn_events
-                        .entry(thread_id.to_string())
-                        .or_default();
-                    let entry = (turn_id.to_string(), "completed");
-                    if !buf.contains(&entry) {
-                        if buf.len() >= MAX_BUFFERED_TURN_EVENTS_PER_START {
-                            self.dropped_buffered_turn_events += 1;
-                        } else {
-                            buf.push(entry);
+                    if let Some(entry) = self
+                        .pre_id_buffers
+                        .values_mut()
+                        .find(|e| e.thread_id == thread_id)
+                    {
+                        match entry.turn_id.as_deref() {
+                            None => {
+                                entry.turn_id = Some(turn_id.to_string());
+                                entry.completed = true;
+                            }
+                            Some(existing) if existing == turn_id => {
+                                entry.completed = true;
+                            }
+                            Some(existing) => {
+                                return Err(format!(
+                                    "invalid-frame: pre-id buffer overflow for thread {thread_id}: already holds {existing}, got {turn_id}"
+                                ));
+                            }
                         }
                     }
                 }
+                Ok(())
             }
-            _ => {}
+            _ => Ok(()),
         }
     }
 
-    /// Complete admitting or rejecting a `turn/start` RPC response inside the owner (`L9`, C2).
-    /// Returns `Err` (F2 `invalid-frame`) if `admitted_turn_id` was already admitted on this connection.
+    /// Complete admitting or rejecting a `turn/start` RPC response inside the owner (`L9`, `Erratum 2 §6`).
+    /// Removes the entry keyed by `req_id` and returns `Err` (F2 `invalid-frame`) if `admitted_turn_id`
+    /// is already admitted or held by another pending start's buffer entry.
     pub fn finish_pending_turn_start(
         &mut self,
+        req_id: u64,
         thread_id: &str,
         admitted_turn_id: Option<&str>,
     ) -> Result<(), String> {
@@ -2409,19 +2503,23 @@ impl ClientOwner {
             }
             self.pending_starts_total = self.pending_starts_total.saturating_sub(1);
         }
-        let buffered = self
-            .buffered_turn_events
-            .remove(thread_id)
-            .unwrap_or_default();
+        let buffered = self.pre_id_buffers.remove(&req_id);
         if let Some(tid) = admitted_turn_id {
-            if self.in_flight_turn_ids.contains_key(tid) || self.admitted_turn_ids.contains(tid) {
+            let held_by_other = self
+                .pre_id_buffers
+                .values()
+                .any(|other| other.turn_id.as_deref() == Some(tid));
+            if self.in_flight_turn_ids.contains_key(tid)
+                || self.admitted_turn_ids.contains(tid)
+                || held_by_other
+            {
                 return Err(format!("invalid-frame: duplicate turn/start turn id {tid}"));
             }
             self.admitted_turn_ids.insert(tid.to_string());
             self.in_flight_turn_ids
                 .insert(tid.to_string(), thread_id.to_string());
-            for (ev_turn_id, kind) in buffered {
-                if ev_turn_id == tid && kind == "completed" {
+            if let Some(entry) = buffered {
+                if entry.turn_id.as_deref() == Some(tid) && entry.completed {
                     self.in_flight_turn_ids.remove(tid);
                 }
             }
@@ -2580,23 +2678,248 @@ pub type StopWorkerSpawner = Arc<
         + Sync,
 >;
 
+#[cfg(unix)]
+pub type PollFn = Arc<
+    dyn Fn(&mut [libc::pollfd], libc::c_int) -> std::io::Result<libc::c_int> + Send + Sync,
+>;
+
 #[derive(Clone, Default)]
 pub struct TestStopHooks {
     pub delay_l7: Option<Duration>,
+    pub now_fn: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
+    pub on_poll_iter: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_grace_poll_or_sleep: Option<Arc<dyn Fn() + Send + Sync>>,
     pub spawner: Option<StopWorkerSpawner>,
     pub on_l7_thread: Option<Arc<dyn Fn(thread::ThreadId) + Send + Sync>>,
-    pub on_inline_fallback: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_fallback_thread: Option<Arc<dyn Fn(thread::ThreadId) + Send + Sync>>,
+    pub on_inline_last_resort: Option<Arc<dyn Fn(thread::ThreadId) + Send + Sync>>,
     pub on_before_response_relock: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(unix)]
+    pub stub_cancel_pipe_write: bool,
+    #[cfg(unix)]
+    pub stub_shutdown: bool,
+    #[cfg(unix)]
+    pub inject_cancel_pipe_write_err: Option<String>,
+    #[cfg(unix)]
+    pub inject_shutdown_err: Option<String>,
+    #[cfg(unix)]
+    pub fail_cancel_pipe_create: bool,
+    #[cfg(unix)]
+    pub on_cancel_pipe_write: Option<Arc<dyn Fn(Result<(), String>) + Send + Sync>>,
+    #[cfg(unix)]
+    pub on_shutdown: Option<Arc<dyn Fn(Result<(), String>) + Send + Sync>>,
+    #[cfg(unix)]
+    pub on_before_poll: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(unix)]
+    pub poll_seam: Option<PollFn>,
+}
+
+/// Create a Unix cancel pipe (`Erratum 1 §3.2`): both ends `FD_CLOEXEC`, write end `O_NONBLOCK`.
+#[cfg(unix)]
+fn create_cancel_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // Wrap immediately in OwnedFd so any fcntl failure closes both fds without leaking.
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+    for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    let wflags = unsafe { libc::fcntl(write_fd.as_raw_fd(), libc::F_GETFL) };
+    if wflags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(write_fd.as_raw_fd(), libc::F_SETFL, wflags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((read_fd, write_fd))
+}
+
+/// Non-blocking 1-byte write to the cancel pipe (`Erratum 1 §3.4 (a)`).
+/// Retries `EINTR`; treats `EAGAIN`/`EWOULDBLOCK` as success; ignores `EPIPE`.
+#[cfg(unix)]
+fn write_cancel_pipe(fd: RawFd) -> std::io::Result<()> {
+    let byte: [u8; 1] = [1];
+    loop {
+        let rc = unsafe { libc::write(fd, byte.as_ptr() as *const libc::c_void, 1) };
+        if rc > 0 {
+            return Ok(());
+        }
+        if rc == 0 {
+            continue;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == ErrorKind::WouldBlock {
+            return Ok(());
+        }
+        if err.raw_os_error() == Some(libc::EPIPE) {
+            return Ok(());
+        }
+        return Err(err);
+    }
+}
+
+/// `Read` adapter sitting beneath `BufReader` and `read_bounded_line` (`Erratum 1 §3.3`).
+/// Runs `poll([socket_fd POLLIN, cancel_read_fd POLLIN], timeout = -1)` before every underlying
+/// blocking `read()` syscall. Never sets `O_NONBLOCK` or `SO_RCVTIMEO` on the socket.
+#[cfg(unix)]
+struct PollCancelReader {
+    stream: UnixStream,
+    initial_buf: Vec<u8>,
+    initial_pos: usize,
+    cancel_read: OwnedFd,
+    cancelled: bool,
+    cancel_fd_error: bool,
+    on_before_poll: Option<Arc<dyn Fn() + Send + Sync>>,
+    poll_fn: Option<PollFn>,
+}
+
+#[cfg(unix)]
+impl PollCancelReader {
+    fn new(
+        stream: UnixStream,
+        initial_buf: Vec<u8>,
+        cancel_read: OwnedFd,
+        on_before_poll: Option<Arc<dyn Fn() + Send + Sync>>,
+        poll_fn: Option<PollFn>,
+    ) -> Self {
+        Self {
+            stream,
+            initial_buf,
+            initial_pos: 0,
+            cancel_read,
+            cancelled: false,
+            cancel_fd_error: false,
+            on_before_poll,
+            poll_fn,
+        }
+    }
+
+    fn was_cancelled(&self) -> bool {
+        self.cancelled
+    }
+
+    fn had_cancel_fd_error(&self) -> bool {
+        self.cancel_fd_error
+    }
+
+    fn shutdown_socket(&self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+#[cfg(unix)]
+impl Read for PollCancelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.initial_pos < self.initial_buf.len() {
+            let avail = &self.initial_buf[self.initial_pos..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.initial_pos += n;
+            if self.initial_pos == self.initial_buf.len() {
+                self.initial_buf.clear();
+                self.initial_buf.shrink_to_fit();
+                self.initial_pos = 0;
+            }
+            return Ok(n);
+        }
+        loop {
+            if let Some(ref cb) = self.on_before_poll {
+                cb();
+            }
+            let mut pfds = [
+                libc::pollfd {
+                    fd: self.stream.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.cancel_read.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // Erratum 1 §3.3 item 1: timeout is ALWAYS -1 (infinite wait). No other value allowed.
+            let rc = if let Some(ref poll_f) = self.poll_fn {
+                poll_f(&mut pfds, -1)
+            } else {
+                let r = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+                if r < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(r)
+                }
+            };
+            match rc {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+                Ok(0) => continue,
+                Ok(_) => {}
+            }
+            // Erratum 1 §3.3 item 3: cancel fd checked FIRST.
+            // Note: on macOS/BSD (Darwin XNU), closing the pipe write end with 0 bytes written
+            // reports `POLLIN | POLLHUP` (unlike Linux which reports `POLLHUP` only). When both
+            // `POLLIN` and `POLLHUP` are set, query `FIONREAD` (non-blocking peek, never reads or
+            // drains the pipe) so 0-byte EOF is classified as `POLLHUP` (T-L7e-6/7) while >=1 byte
+            // written is classified as `POLLIN` cancel (§3.5).
+            let c_rev = pfds[1].revents;
+            if (c_rev & libc::POLLIN) != 0 {
+                let is_pure_hup_eof = if (c_rev & libc::POLLHUP) != 0 {
+                    let mut avail: libc::c_int = 0;
+                    let ok = unsafe {
+                        libc::ioctl(self.cancel_read.as_raw_fd(), libc::FIONREAD, &mut avail)
+                    } == 0;
+                    ok && avail == 0
+                } else {
+                    false
+                };
+                if !is_pure_hup_eof {
+                    self.cancelled = true;
+                    return Err(std::io::Error::new(
+                        ErrorKind::Other,
+                        "madc-reader-cancelled",
+                    ));
+                }
+            }
+            if (c_rev & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                self.cancel_fd_error = true;
+                return Err(std::io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "madc-cancel-fd-error",
+                ));
+            }
+            // Erratum 1 §3.3 item 4: socket reports any event -> perform blocking read() on socket.
+            if pfds[0].revents != 0 {
+                return self.stream.read(buf);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
 struct StopInFlight {
     done: Arc<(Mutex<bool>, Condvar)>,
     shared_child: Option<SharedChild>,
+    hooks: Option<Arc<TestStopHooks>>,
 }
 
 #[cfg(unix)]
 pub(crate) struct StopState {
+    /// Cancel-pipe write end: lives as long as the client (`Erratum 1 §3.2, §3.6`), closed only
+    /// when `StopState` drops after `Closed`.
+    cancel_write: Option<Arc<OwnedFd>>,
     cancel_stream: Option<UnixStream>,
     spawned: Option<SpawnedServe>,
     in_flight: Option<Arc<StopInFlight>>,
@@ -2606,16 +2929,15 @@ pub(crate) struct StopState {
 }
 
 /// Start (or join) bounded L7 stop work and wait up to `deadline`, issuing a single lock-guarded
-/// `Child::kill()` on expiry (`AM2 §6` Expiry / C6 / C8). Used by waiting callers (`RunEvent::Exit`,
-/// `disconnect_engine`, `confirm_quit`, R4 cleanup, `Drop`).
+/// `Child::kill()` on expiry (`Erratum 2 §3.2–§3.4`). Used by waiting callers (`RunEvent::Exit`,
+/// `disconnect_engine`, R4 cleanup, `Drop`).
 #[cfg(unix)]
 pub(crate) fn stop_child(stop_arc: &Arc<Mutex<StopState>>, deadline: Instant) {
     stop_child_inner(stop_arc, deadline, true);
 }
 
-/// Hand off L7 stop work to the worker thread and return immediately without blocking the Tauri
-/// event loop (`AM2 §6`, C1/M-1). The only exception is worker thread spawn failure, which runs the
-/// bounded inline fallback on the caller's thread outside `stop_state` and `owner`.
+/// Hand off L7 stop work to the stop thread (worker -> fallback thread -> non-blocking inline last
+/// resort) and return promptly without blocking the Tauri event loop (`Erratum 2 §3.2, §3.4`).
 #[cfg(unix)]
 pub(crate) fn stop_child_async(stop_arc: &Arc<Mutex<StopState>>, deadline: Instant) {
     stop_child_inner(stop_arc, deadline, false);
@@ -2635,7 +2957,10 @@ fn stop_child_inner(
         if let Some(existing) = g.in_flight.clone() {
             Err(existing)
         } else {
-            let cancel = g.cancel_stream.take();
+            // Clone Arc<OwnedFd> so StopState retains ownership for the client's lifetime
+            // (Erratum 1 §3.2, §3.6) while the stop path issues the non-blocking cancel-pipe write.
+            let cancel_write = g.cancel_write.clone();
+            let cancel_stream = g.cancel_stream.take();
             let spawned = g.spawned.take();
             let shared_child = spawned.as_ref().map(|s| s.child.clone());
             let done = Arc::new((Mutex::new(false), Condvar::new()));
@@ -2643,31 +2968,39 @@ fn stop_child_inner(
             let record = Arc::new(StopInFlight {
                 done: Arc::clone(&done),
                 shared_child,
+                hooks: hooks.clone(),
             });
             g.in_flight = Some(Arc::clone(&record));
-            Ok((record, cancel, spawned, done, hooks))
+            Ok((record, cancel_write, cancel_stream, spawned, done, hooks))
         }
     };
-    // `stop_state` guard is dropped before thread spawn or inline fallback.
+    // `stop_state` guard is dropped before thread spawn or inline last resort.
 
     let in_flight = match existing_or_start {
         Err(existing) => existing,
-        Ok((record, cancel, spawned, done, hooks)) => {
-            // Keep `(cancel, spawned)` in a shared slot so if thread spawn fails (`Err`),
-            // ownership is returned to the caller for the real inline fallback (`AM2 §6` Spawn failure).
-            let work_slot: Arc<Mutex<Option<(Option<UnixStream>, Option<SpawnedServe>)>>> =
-                Arc::new(Mutex::new(Some((cancel, spawned))));
+        Ok((record, cancel_write, cancel_stream, spawned, done, hooks)) => {
+            type L7Payload = (Option<Arc<OwnedFd>>, Option<UnixStream>, Option<SpawnedServe>);
+            let work_slot: Arc<Mutex<Option<L7Payload>>> =
+                Arc::new(Mutex::new(Some((cancel_write, cancel_stream, spawned))));
+
+            // Tier 1: dedicated worker thread (`Erratum 2 §3.4` item 1).
             let slot_for_worker = Arc::clone(&work_slot);
             let done_for_worker = Arc::clone(&done);
             let hooks_for_worker = hooks.clone();
-
             let worker_fn: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
                 let work = slot_for_worker
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .take();
-                if let Some((c, s)) = work {
-                    run_l7_work(c, s, deadline, &done_for_worker, hooks_for_worker.as_deref());
+                if let Some((cw, cs, s)) = work {
+                    run_l7_work(
+                        cw,
+                        cs,
+                        s,
+                        deadline,
+                        &done_for_worker,
+                        hooks_for_worker.as_deref(),
+                    );
                 }
             });
 
@@ -2682,22 +3015,67 @@ fn stop_child_inner(
             match spawn_res {
                 Ok(_jh) => record,
                 Err(_) => {
-                    // Real spawn-failure path (`AM2 §6` Spawn failure, H-2): runs inline on the
-                    // caller's thread with `stop_state` unlocked and never inside `owner`.
-                    if let Some(cb) = hooks.as_ref().and_then(|h| h.on_inline_fallback.as_ref()) {
-                        cb();
-                    }
-                    let work = work_slot.lock().unwrap_or_else(|p| p.into_inner()).take();
-                    if let Some((c, s)) = work {
-                        run_l7_work(c, s, deadline, &done, hooks.as_deref());
-                    } else {
-                        let (lk, cv) = &*done;
-                        if let Ok(mut d) = lk.lock() {
-                            *d = true;
-                            cv.notify_all();
+                    // Tier 2: dedicated fallback thread running the same L7 + deadline (`Erratum 2 §3.4` item 2).
+                    let slot_for_fb = Arc::clone(&work_slot);
+                    let done_for_fb = Arc::clone(&done);
+                    let hooks_for_fb = hooks.clone();
+                    let fallback_fn: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+                        if let Some(cb) = hooks_for_fb
+                            .as_ref()
+                            .and_then(|h| h.on_fallback_thread.as_ref())
+                        {
+                            cb(thread::current().id());
+                        }
+                        let work = slot_for_fb
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .take();
+                        if let Some((cw, cs, s)) = work {
+                            run_l7_work(
+                                cw,
+                                cs,
+                                s,
+                                deadline,
+                                &done_for_fb,
+                                hooks_for_fb.as_deref(),
+                            );
+                        }
+                    });
+
+                    let fb_res =
+                        if let Some(spawner) = hooks.as_ref().and_then(|h| h.spawner.as_ref()) {
+                            spawner(fallback_fn)
+                        } else {
+                            thread::Builder::new()
+                                .name("madc-l7-stop-fallback".to_string())
+                                .spawn(fallback_fn)
+                        };
+
+                    match fb_res {
+                        Ok(_jh) => record,
+                        Err(_) => {
+                            // Tier 3: non-blocking inline last resort (`Erratum 2 §3.4` item 3).
+                            // Never holds `owner` or `stop_state`; runs (a) cancel-pipe write +
+                            // (b) shutdown(Shutdown::Both) + (c') immediate lock-guarded kill()
+                            // with NO stdin-EOF grace, NO try_wait poll loop, NO blocking reap.
+                            if let Some(cb) = hooks
+                                .as_ref()
+                                .and_then(|h| h.on_inline_last_resort.as_ref())
+                            {
+                                cb(thread::current().id());
+                            }
+                            let work = work_slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+                            if let Some((cw, cs, s)) = work {
+                                run_l7_last_resort_inline(cw, cs, s, &done, hooks.as_deref());
+                            } else {
+                                let (lk, cv) = &*done;
+                                let mut d = lk.lock().unwrap_or_else(|p| p.into_inner());
+                                *d = true;
+                                cv.notify_all();
+                            }
+                            return;
                         }
                     }
-                    return;
                 }
             }
         }
@@ -2707,13 +3085,27 @@ fn stop_child_inner(
         return;
     }
 
+    let now = || {
+        in_flight
+            .hooks
+            .as_ref()
+            .and_then(|h| h.now_fn.as_ref())
+            .map(|f| f())
+            .unwrap_or_else(Instant::now)
+    };
+    let uses_fake_clock = in_flight
+        .hooks
+        .as_ref()
+        .and_then(|h| h.now_fn.as_ref())
+        .is_some();
+
     let (lk, cv) = &*in_flight.done;
     let mut finished = match lk.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
     while !*finished {
-        let rem = deadline.saturating_duration_since(Instant::now());
+        let rem = deadline.saturating_duration_since(now());
         if rem.is_zero() {
             if let Some(ref shared_child) = in_flight.shared_child {
                 shared_child.kill_once();
@@ -2721,7 +3113,12 @@ fn stop_child_inner(
             }
             return;
         }
-        let (next, _) = match cv.wait_timeout(finished, rem) {
+        let wait_slice = if uses_fake_clock {
+            rem.min(Duration::from_millis(10))
+        } else {
+            rem
+        };
+        let (next, _) = match cv.wait_timeout(finished, wait_slice) {
             Ok(v) => v,
             Err(p) => p.into_inner(),
         };
@@ -2729,9 +3126,55 @@ fn stop_child_inner(
     }
 }
 
+/// Issue Unix L7 wake steps (a) cancel-pipe write and (b) `shutdown(Shutdown::Both)` independently.
+/// Failure of one is logged and skips neither the other nor step (c)/(c') (`Erratum 1 §3.4`).
+#[cfg(unix)]
+fn run_l7_wake(
+    cancel_write: Option<Arc<OwnedFd>>,
+    cancel_stream: Option<UnixStream>,
+    hooks: Option<&TestStopHooks>,
+) {
+    if let Some(write_fd) = cancel_write {
+        let stubbed = hooks.is_some_and(|h| h.stub_cancel_pipe_write);
+        if !stubbed {
+            let res = if let Some(msg) = hooks.and_then(|h| h.inject_cancel_pipe_write_err.as_ref())
+            {
+                Err(std::io::Error::new(ErrorKind::Other, msg.clone()))
+            } else {
+                write_cancel_pipe(write_fd.as_raw_fd())
+            };
+            if let Err(ref e) = res {
+                eprintln!("madc-desktop: L7 cancel-pipe write failed: {e}");
+            }
+            if let Some(cb) = hooks.and_then(|h| h.on_cancel_pipe_write.as_ref()) {
+                cb(res.map_err(|e| e.to_string()));
+            }
+        }
+        drop(write_fd);
+    }
+    if let Some(stream) = cancel_stream {
+        let stubbed = hooks.is_some_and(|h| h.stub_shutdown);
+        if !stubbed {
+            let res = if let Some(msg) = hooks.and_then(|h| h.inject_shutdown_err.as_ref()) {
+                Err(std::io::Error::new(ErrorKind::Other, msg.clone()))
+            } else {
+                stream.shutdown(Shutdown::Both)
+            };
+            if let Err(ref e) = res {
+                eprintln!("madc-desktop: L7 cancel socket shutdown failed: {e}");
+            }
+            if let Some(cb) = hooks.and_then(|h| h.on_shutdown.as_ref()) {
+                cb(res.map_err(|e| e.to_string()));
+            }
+        }
+        drop(stream);
+    }
+}
+
 #[cfg(unix)]
 fn run_l7_work(
-    cancel: Option<UnixStream>,
+    cancel_write: Option<Arc<OwnedFd>>,
+    cancel_stream: Option<UnixStream>,
     mut spawned: Option<SpawnedServe>,
     deadline: Instant,
     done: &(Mutex<bool>, Condvar),
@@ -2742,29 +3185,49 @@ fn run_l7_work(
             cb(thread::current().id());
         }
     }
-    if let Some(stream) = cancel {
-        let _ = stream.shutdown(Shutdown::Both);
-        drop(stream);
-    }
+    run_l7_wake(cancel_write, cancel_stream, hooks);
     if let Some(h) = hooks {
         if let Some(d) = h.delay_l7 {
             thread::sleep(d);
         }
     }
     if let Some(ref mut child) = spawned {
-        let _ = child.stop_with_deadline(deadline);
+        let _ = child.stop_with_deadline_hooks(deadline, hooks);
     }
     let (lk, cv) = done;
-    if let Ok(mut g) = lk.lock() {
-        *g = true;
-        cv.notify_all();
+    let mut g = lk.lock().unwrap_or_else(|p| p.into_inner());
+    *g = true;
+    cv.notify_all();
+}
+
+/// Non-blocking inline last resort (`Erratum 2 §3.4` item 3):
+/// Runs (a) cancel-pipe write + (b) `shutdown(Shutdown::Both)` + (c') immediate lock-guarded
+/// `kill()` (no stdin-EOF grace, no `try_wait` poll loop, no blocking reap), then marks stop done.
+#[cfg(unix)]
+fn run_l7_last_resort_inline(
+    cancel_write: Option<Arc<OwnedFd>>,
+    cancel_stream: Option<UnixStream>,
+    spawned: Option<SpawnedServe>,
+    done: &(Mutex<bool>, Condvar),
+    hooks: Option<&TestStopHooks>,
+) {
+    run_l7_wake(cancel_write, cancel_stream, hooks);
+    if let Some(mut child) = spawned {
+        child.child.kill_once();
+        drop(child.stdin.take());
+        child.skip_drop_stop = true;
+        drop(child);
     }
+    let (lk, cv) = done;
+    let mut g = lk.lock().unwrap_or_else(|p| p.into_inner());
+    *g = true;
+    cv.notify_all();
 }
 
 #[cfg(unix)]
 struct HandshakeClient {
-    reader: BufReader<UnixStream>,
-    writer: UnixStream,
+    reader: Option<BufReader<UnixStream>>,
+    writer: Option<UnixStream>,
     next_id: u64,
     line_buf: Vec<u8>,
     owner: Arc<Mutex<ClientOwner>>,
@@ -2796,6 +3259,19 @@ struct SocketClientInner {
 #[cfg(unix)]
 impl Drop for SocketClientInner {
     fn drop(&mut self) {
+        let already_stopping = self
+            .stop_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .in_flight
+            .is_some();
+        if already_stopping {
+            if let Ok(mut o) = self.owner.try_lock() {
+                o.close_to_closed("disconnect", &*self.sink);
+            }
+            self.drain_cv.notify_all();
+            return;
+        }
         if let Ok(mut o) = self.owner.lock() {
             o.close_to_closed("disconnect", &*self.sink);
         }
@@ -2863,13 +3339,17 @@ impl HandshakeClient {
         if write_rem.is_zero() {
             return Err(format!("RPC {method} timed out before write"));
         }
-        self.writer
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| "handshake writer unavailable".to_string())?;
+        writer
             .set_write_timeout(Some(write_rem))
             .map_err(|e| format!("set_write_timeout failed: {e}"))?;
-        self.writer
+        writer
             .write_all(line.as_bytes())
             .map_err(|e| format!("socket write failed: {e}"))?;
-        self.writer
+        writer
             .flush()
             .map_err(|e| format!("socket flush failed: {e}"))?;
 
@@ -2878,12 +3358,16 @@ impl HandshakeClient {
             if read_rem.is_zero() {
                 return Err(format!("RPC {method} timed out waiting for reply"));
             }
-            self.reader
+            let reader = self
+                .reader
+                .as_mut()
+                .ok_or_else(|| "handshake reader unavailable".to_string())?;
+            reader
                 .get_ref()
                 .set_read_timeout(Some(read_rem))
                 .map_err(|e| format!("set_read_timeout failed: {e}"))?;
 
-            match read_bounded_line(&mut self.reader, &mut self.line_buf) {
+            match read_bounded_line(reader, &mut self.line_buf) {
                 BoundedLine::Line(resp_line) => {
                     if resp_line.trim().is_empty() {
                         continue;
@@ -2963,30 +3447,31 @@ impl HandshakeClient {
         spawned: Option<SpawnedServe>,
         hooks: Option<Arc<TestStopHooks>>,
     ) -> Result<SocketClient, String> {
+        let reader_ref = self
+            .reader
+            .as_ref()
+            .ok_or_else(|| "handshake reader missing".to_string())?;
+        let writer_ref = self
+            .writer
+            .as_ref()
+            .ok_or_else(|| "handshake writer missing".to_string())?;
+
         // AM2 §2.2 (iii): clear read timeout once before reader starts; never re-arm SO_RCVTIMEO.
         // Note: on macOS, if peer closed right after initialize, setsockopt returns EINVAL; reader immediately observes EOF.
-        let _ = self.reader.get_ref().set_read_timeout(None);
-        let _ = self.writer.set_write_timeout(Some(INTERACTIVE_RPC_TIMEOUT));
-        let cancel_stream = self
-            .reader
+        let _ = reader_ref.get_ref().set_read_timeout(None);
+        let _ = writer_ref.set_write_timeout(Some(INTERACTIVE_RPC_TIMEOUT));
+        let cancel_stream = reader_ref
             .get_ref()
             .try_clone()
             .map_err(|e| format!("socket clone for cancel handle failed: {e}"))?;
 
-        let reader = std::mem::replace(&mut self.reader, {
-            // dummy replaced below; move stream out cleanly using ManuallyDrop or take pattern?
-            // Wait: simpler cleanly via cloning/taking? Actually HandshakeClient doesn't need Drop once transferred!
-            BufReader::new(
-                cancel_stream
-                    .try_clone()
-                    .map_err(|e| format!("socket clone failed: {e}"))?,
-            )
-        });
-        let writer = self
-            .writer
-            .try_clone()
-            .map_err(|e| format!("writer clone failed: {e}"))?;
-        let line_buf = std::mem::take(&mut self.line_buf);
+        // Erratum 1 §3.2: create Unix cancel pipe BEFORE entering Open; failure fails pre-Open.
+        if hooks.as_ref().is_some_and(|h| h.fail_cancel_pipe_create) {
+            return Err("failed to create reader cancel pipe: injected failure".to_string());
+        }
+        let (cancel_read, cancel_write) =
+            create_cancel_pipe().map_err(|e| format!("failed to create reader cancel pipe: {e}"))?;
+
         let owner = Arc::clone(&self.owner);
         let sink = Arc::clone(&self.sink);
         let info = self.info.clone();
@@ -3001,15 +3486,37 @@ impl HandshakeClient {
             }
             o.phase = LifecyclePhase::Open;
         }
-        // Defuse HandshakeClient Drop cleanly because phase is now Open.
-        std::mem::forget(self);
+
+        // Phase is now Open, so HandshakeClient::drop is a no-op and owns no fds after take().
+        let old_reader = self
+            .reader
+            .take()
+            .ok_or_else(|| "handshake reader missing".to_string())?;
+        let initial_buf = old_reader.buffer().to_vec();
+        let read_stream = old_reader.into_inner();
+        let writer = self
+            .writer
+            .take()
+            .ok_or_else(|| "handshake writer missing".to_string())?;
+        let line_buf = std::mem::take(&mut self.line_buf);
 
         let before_relock = hooks
             .as_ref()
             .and_then(|h| h.on_before_response_relock.clone());
+        let on_before_poll = hooks.as_ref().and_then(|h| h.on_before_poll.clone());
+        let poll_seam = hooks.as_ref().and_then(|h| h.poll_seam.clone());
+        let reader = BufReader::new(PollCancelReader::new(
+            read_stream,
+            initial_buf,
+            cancel_read,
+            on_before_poll,
+            poll_seam,
+        ));
+
         let drain_cv = Arc::new(Condvar::new());
         let reader_done = Arc::new(AtomicBool::new(false));
         let stop_state = Arc::new(Mutex::new(StopState {
+            cancel_write: Some(Arc::new(cancel_write)),
             cancel_stream: Some(cancel_stream),
             spawned,
             in_flight: None,
@@ -3042,7 +3549,7 @@ impl HandshakeClient {
         // Wake drain immediately if handshake staged any notifications (L2 / T-L2).
         drain_cv.notify_all();
 
-        // Spawn dedicated reader thread (sole owner of read half).
+        // Spawn dedicated reader thread (sole owner of read half and cancel pipe read end).
         thread::Builder::new()
             .name("madc-reader".to_string())
             .spawn({
@@ -3093,13 +3600,14 @@ fn drain_thread_loop(
 
 #[cfg(unix)]
 fn reader_thread_loop(
-    mut reader: BufReader<UnixStream>,
+    mut reader: BufReader<PollCancelReader>,
     mut line_buf: Vec<u8>,
     owner: Arc<Mutex<ClientOwner>>,
     cv: Arc<Condvar>,
     reader_done: Arc<AtomicBool>,
     before_response_relock: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
+    let mut should_shutdown_socket = false;
     loop {
         let terminal_reason: Option<&'static str> = match read_bounded_line(&mut reader, &mut line_buf)
         {
@@ -3144,10 +3652,10 @@ fn reader_thread_loop(
                             if !valid {
                                 if let Some(ref tid) = entry.thread_id {
                                     if entry.method == "turn/start" {
-                                        let _ = o.finish_pending_turn_start(tid, None);
+                                        let _ = o.finish_pending_turn_start(id, tid, None);
                                     }
                                 }
-                                o.enter_terminated("invalid-frame");
+                                should_shutdown_socket = o.enter_terminated("invalid-frame");
                                 let _ = entry.reply_tx.send(Err(format!(
                                     "invalid-frame: {} result failed closed shape check",
                                     entry.method
@@ -3158,10 +3666,12 @@ fn reader_thread_loop(
                             if entry.method == "turn/start" {
                                 if let Some(ref tid) = entry.thread_id {
                                     let turn_id = result["turn"]["id"].as_str();
-                                    if let Err(dup_err) = o.finish_pending_turn_start(tid, turn_id)
+                                    if let Err(dup_err) =
+                                        o.finish_pending_turn_start(id, tid, turn_id)
                                     {
-                                        // M-2 (C2): Duplicate admitted turn.id -> F2 invalid-frame.
-                                        o.enter_terminated("invalid-frame");
+                                        // Erratum 2 §6: duplicate admitted or buffered turn.id -> F2 invalid-frame.
+                                        should_shutdown_socket =
+                                            o.enter_terminated("invalid-frame");
                                         let _ = entry.reply_tx.send(Err(dup_err));
                                         cv.notify_all();
                                         break;
@@ -3182,7 +3692,7 @@ fn reader_thread_loop(
                         if let Some(entry) = o.pending.remove(&id) {
                             if entry.method == "turn/start" {
                                 if let Some(ref tid) = entry.thread_id {
-                                    let _ = o.finish_pending_turn_start(tid, None);
+                                    let _ = o.finish_pending_turn_start(id, tid, None);
                                 }
                             }
                             let _ = entry.reply_tx.send(Err(format!("engine RPC error: {error}")));
@@ -3195,6 +3705,7 @@ fn reader_thread_loop(
                     FrameClass::Notification(verdict) => {
                         let mut o = owner.lock().unwrap_or_else(|p| p.into_inner());
                         if matches!(o.flush_due_drops(Instant::now()), Ok(true)) {
+                            should_shutdown_socket = true;
                             cv.notify_all();
                             break;
                         }
@@ -3203,7 +3714,13 @@ fn reader_thread_loop(
                         match verdict {
                             NotificationVerdict::Forwardable { method, params } => {
                                 if method == "turn/started" || method == "turn/completed" {
-                                    o.observe_turn_notification(&method, &params);
+                                    if o.observe_turn_notification(&method, &params).is_err() {
+                                        // Erratum 2 §6 item 4: pre-id buffer overflow -> F2 invalid-frame.
+                                        should_shutdown_socket =
+                                            o.enter_terminated("invalid-frame");
+                                        cv.notify_all();
+                                        break;
+                                    }
                                 }
                                 if matches!(o.enqueue_forwardable(method, params), Ok(true)) {
                                     overflowed = true;
@@ -3238,6 +3755,7 @@ fn reader_thread_loop(
                             }
                         }
                         if overflowed {
+                            should_shutdown_socket = true;
                             cv.notify_all();
                             break;
                         }
@@ -3249,17 +3767,46 @@ fn reader_thread_loop(
             BoundedLine::Eof => Some("eof"),
             BoundedLine::Oversize => Some("oversize-frame"),
             BoundedLine::InvalidUtf8 => Some("invalid-frame"),
-            BoundedLine::ReadError(_, _) => Some("read-error"),
+            BoundedLine::ReadError(_, _) => {
+                if reader.get_ref().was_cancelled() {
+                    // Erratum 1 §3.5: POLLIN on cancel fd -> exit immediately;
+                    // never take owner, never emit, never call shutdown on reader socket.
+                    reader_done.store(true, Ordering::Release);
+                    return;
+                }
+                if reader.get_ref().had_cancel_fd_error() {
+                    // Erratum 1 §3.3 item 3 & §3.5: cancel-fd POLLHUP/POLLERR/POLLNVAL.
+                    // Take owner and re-check phase: Open -> read-error; else no-op.
+                    let transitioned = {
+                        let mut o = owner.lock().unwrap_or_else(|p| p.into_inner());
+                        if matches!(o.phase, LifecyclePhase::Open) {
+                            let changed = o.enter_terminated("read-error");
+                            cv.notify_all();
+                            changed
+                        } else {
+                            false
+                        }
+                    };
+                    if transitioned {
+                        reader.get_ref().shutdown_socket();
+                    }
+                    reader_done.store(true, Ordering::Release);
+                    return;
+                }
+                Some("read-error")
+            }
         };
 
         if let Some(reason) = terminal_reason {
             let mut o = owner.lock().unwrap_or_else(|p| p.into_inner());
-            o.enter_terminated(reason);
+            should_shutdown_socket = o.enter_terminated(reason);
             cv.notify_all();
             break;
         }
     }
-    let _ = reader.get_ref().shutdown(Shutdown::Both);
+    if should_shutdown_socket {
+        reader.get_ref().shutdown_socket();
+    }
     reader_done.store(true, Ordering::Release);
 }
 
@@ -3382,8 +3929,8 @@ impl SocketClient {
             .map_err(|e| format!("socket clone failed: {e}"))?;
         let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
         let mut hs = HandshakeClient {
-            reader: BufReader::new(stream),
-            writer,
+            reader: Some(BufReader::new(stream)),
+            writer: Some(writer),
             next_id: 1,
             line_buf: Vec::new(),
             owner: Arc::new(Mutex::new(ClientOwner::new(epoch))),
@@ -3438,6 +3985,16 @@ impl SocketClient {
             .lock()
             .map(|s| s.reader_done.load(Ordering::Acquire))
             .unwrap_or(true)
+    }
+
+    #[cfg(test)]
+    pub fn close_cancel_write_for_test(&self) {
+        let mut g = self
+            .inner
+            .stop_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _ = g.cancel_write.take();
     }
 
     #[cfg(test)]
@@ -3499,8 +4056,7 @@ impl SocketClient {
             }
             if method == "turn/start" {
                 if let Some(ref tid) = thread_id {
-                    *o.pending_starts.entry(tid.clone()).or_insert(0) += 1;
-                    o.pending_starts_total += 1;
+                    o.register_pending_turn_start(id, tid);
                 }
             }
             o.pending.insert(
@@ -3547,7 +4103,7 @@ impl SocketClient {
             let mut o = self.inner.owner.lock().unwrap_or_else(|p| p.into_inner());
             if o.pending.remove(&id).is_some() && method == "turn/start" {
                 if let Some(ref tid) = thread_id {
-                    let _ = o.finish_pending_turn_start(tid, None);
+                    let _ = o.finish_pending_turn_start(id, tid, None);
                 }
             }
             return Err(err_msg);
@@ -3560,7 +4116,7 @@ impl SocketClient {
                 let mut o = self.inner.owner.lock().unwrap_or_else(|p| p.into_inner());
                 if o.pending.remove(&id).is_some() && method == "turn/start" {
                     if let Some(ref tid) = thread_id {
-                        let _ = o.finish_pending_turn_start(tid, None);
+                        let _ = o.finish_pending_turn_start(id, tid, None);
                     }
                 }
                 Err(format!("RPC {method} timed out waiting for reply"))
@@ -3578,8 +4134,21 @@ impl SocketClient {
         };
         self.inner.drain_cv.notify_all();
         // H-1: never wait on write_half without a deadline; on expiry proceed to stop_child.
-        let write_lock_deadline = deadline.min(Instant::now() + EXIT_LOCK_WAIT);
-        if let Some(mut wg) = lock_with_deadline(&self.inner.write_half, write_lock_deadline) {
+        let now_fn = self
+            .inner
+            .stop_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .hooks
+            .as_ref()
+            .and_then(|h| h.now_fn.clone());
+        let now = now_fn.as_ref().map(|f| f()).unwrap_or_else(Instant::now);
+        let write_lock_deadline = deadline.min(now + EXIT_LOCK_WAIT);
+        if let Some(mut wg) = lock_with_deadline_using(
+            &self.inner.write_half,
+            write_lock_deadline,
+            now_fn.as_deref(),
+        ) {
             let _ = wg.take();
         }
         stop_child(&self.inner.stop_state, deadline);
@@ -3681,6 +4250,7 @@ fn connect_or_spawn_with_timeouts(
         },
         stderr_thread,
         initialized: false,
+        skip_drop_stop: false,
     };
 
     let deadline = Instant::now() + start_window;
@@ -3760,12 +4330,22 @@ fn lock_with_deadline<'a, T>(
     m: &'a Mutex<T>,
     deadline: Instant,
 ) -> Option<std::sync::MutexGuard<'a, T>> {
+    lock_with_deadline_using(m, deadline, None)
+}
+
+#[cfg(unix)]
+fn lock_with_deadline_using<'a, T>(
+    m: &'a Mutex<T>,
+    deadline: Instant,
+    now_fn: Option<&(dyn Fn() -> Instant + Send + Sync)>,
+) -> Option<std::sync::MutexGuard<'a, T>> {
     loop {
         match m.try_lock() {
             Ok(g) => return Some(g),
             Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => {
-                if Instant::now() >= deadline {
+                let now = now_fn.map(|f| f()).unwrap_or_else(Instant::now);
+                if now >= deadline {
                     return None;
                 }
                 thread::sleep(Duration::from_millis(5));
@@ -3782,6 +4362,8 @@ pub struct DesktopController {
     pub client: Mutex<Option<SocketClient>>,
     pub(crate) stop_fallback: Mutex<Option<Arc<Mutex<StopState>>>>,
     pub first_starter_at: Mutex<Option<Instant>>,
+    #[cfg(test)]
+    test_clock: Mutex<Option<Arc<dyn Fn() -> Instant + Send + Sync>>>,
 }
 
 #[cfg(unix)]
@@ -3801,6 +4383,8 @@ impl DesktopController {
             client: Mutex::new(None),
             stop_fallback: Mutex::new(None),
             first_starter_at: Mutex::new(None),
+            #[cfg(test)]
+            test_clock: Mutex::new(None),
         }
     }
 
@@ -3809,6 +4393,25 @@ impl DesktopController {
         *self.stop_fallback.lock().unwrap_or_else(|p| p.into_inner()) =
             Some(Arc::clone(&client.inner.stop_state));
         *self.client.lock().unwrap_or_else(|p| p.into_inner()) = Some(client);
+    }
+
+    #[cfg(test)]
+    pub fn set_clock_for_test(&self, clock: Arc<dyn Fn() -> Instant + Send + Sync>) {
+        *self.test_clock.lock().unwrap_or_else(|p| p.into_inner()) = Some(clock);
+    }
+
+    fn test_now_fn(&self) -> Option<Arc<dyn Fn() -> Instant + Send + Sync>> {
+        #[cfg(test)]
+        {
+            self.test_clock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
     }
 
     fn peek_first_starter(&self) -> Option<Instant> {
@@ -3830,6 +4433,18 @@ impl DesktopController {
                 now
             }
         }
+    }
+
+    /// Erratum 2 §3.1 (r27 L3, r28 L5): `EXIT_LOCK_WAIT` is counted per handler from its own
+    /// first ask `now`; once `exit_started` is set, capped at `first_seen + EXIT_BOUND`.
+    fn handler_lock_deadline(&self, now: Instant) -> Instant {
+        let own = now + EXIT_LOCK_WAIT;
+        if self.exit_started.load(Ordering::Acquire) {
+            if let Some(first_seen) = self.peek_first_starter() {
+                return own.min(first_seen + EXIT_BOUND);
+            }
+        }
+        own
     }
 
     pub fn connect_engine_blocking(
@@ -3919,23 +4534,29 @@ impl DesktopController {
             guard.take()
         };
         if let Some(client) = taken {
-            client.close_and_stop("disconnect", Instant::now() + DISCONNECT_STOP_BOUND);
+            let now = self
+                .test_now_fn()
+                .map(|f| f())
+                .unwrap_or_else(Instant::now);
+            client.close_and_stop("disconnect", now + DISCONNECT_STOP_BOUND);
         }
         Ok(())
     }
 
     /// Close/exit request decision (`CloseRequested` or `ExitRequested` on the Tauri event loop).
-    /// Hands L7 stop work to the worker thread and returns without waiting on `AllowExit` (`M-1`/C1);
-    /// shares one `EXIT_LOCK_WAIT` deadline across `client`, `owner`, and `write_half` (`H-1`).
+    /// Counts `EXIT_LOCK_WAIT` per handler across `client`, `owner`, and `write_half`; hands off
+    /// `stop_child_async` and returns promptly on `AllowExit` or wedge fallback (`Erratum 2 §3.1–§3.2`).
+    /// Never starts `EXIT_BOUND` when opening or refocusing the quit dialog (`T-L13s`).
     pub fn handle_close_or_exit_at(&self, sink: &dyn EventSink, now: Instant) -> CloseDecision {
         if self.exit_started.load(Ordering::Acquire) {
             return CloseDecision::Coalesce;
         }
-        let lock_deadline = self.peek_first_starter().unwrap_or(now) + EXIT_LOCK_WAIT;
-        let client_opt = match lock_with_deadline(&self.client, lock_deadline) {
+        let now_fn = self.test_now_fn();
+        let lock_deadline = self.handler_lock_deadline(now);
+        let client_opt = match lock_with_deadline_using(&self.client, lock_deadline, now_fn.as_deref()) {
             Some(g) => g.clone(),
             None => {
-                // Wedged past EXIT_LOCK_WAIT: allow close & hand off fallback stop within EXIT_BOUND.
+                // Wedged past EXIT_LOCK_WAIT: treat as allow & hand off stop within EXIT_BOUND.
                 let first_seen = self.record_or_get_first_starter(now);
                 self.shutting_down.store(true, Ordering::Release);
                 self.exit_started.store(true, Ordering::Release);
@@ -3967,7 +4588,9 @@ impl DesktopController {
         };
 
         let decision = {
-            let Some(mut owner_g) = lock_with_deadline(&client.inner.owner, lock_deadline) else {
+            let Some(mut owner_g) =
+                lock_with_deadline_using(&client.inner.owner, lock_deadline, now_fn.as_deref())
+            else {
                 let first_seen = self.record_or_get_first_starter(now);
                 self.shutting_down.store(true, Ordering::Release);
                 self.exit_started.store(true, Ordering::Release);
@@ -3989,9 +4612,9 @@ impl DesktopController {
         if decision == CloseDecision::AllowExit {
             client.inner.drain_cv.notify_all();
             let first_seen = self.record_or_get_first_starter(now);
-            let shared_lock_deadline = first_seen + EXIT_LOCK_WAIT;
+            let write_deadline = lock_deadline.min(first_seen + EXIT_BOUND);
             if let Some(mut wg) =
-                lock_with_deadline(&client.inner.write_half, shared_lock_deadline)
+                lock_with_deadline_using(&client.inner.write_half, write_deadline, now_fn.as_deref())
             {
                 let _ = wg.take();
             }
@@ -4041,6 +4664,9 @@ impl DesktopController {
         }
     }
 
+    /// Accepted `confirm_quit` command (`Erratum 2 §3.1–§3.2`): shares per-handler `EXIT_LOCK_WAIT`
+    /// with the same wedge fallback, hands off `stop_child_async`, and returns promptly (never blocks
+    /// on the stop; `RunEvent::Exit` is the waiting callback).
     pub fn confirm_quit_at(
         &self,
         epoch: u64,
@@ -4051,14 +4677,41 @@ impl DesktopController {
         if self.exit_started.load(Ordering::Acquire) {
             return QuitCommandResult { accepted: false };
         }
-        let lock_deadline = self.peek_first_starter().unwrap_or(now) + EXIT_LOCK_WAIT;
-        let Some(client) = lock_with_deadline(&self.client, lock_deadline).and_then(|g| g.clone())
-        else {
+        let now_fn = self.test_now_fn();
+        let lock_deadline = self.handler_lock_deadline(now);
+        let client_opt = match lock_with_deadline_using(&self.client, lock_deadline, now_fn.as_deref()) {
+            Some(g) => g.clone(),
+            None => {
+                // Wedge fallback (Erratum 2 §3.1): treat as allow & hand off stop without owner.
+                let first_seen = self.record_or_get_first_starter(now);
+                self.shutting_down.store(true, Ordering::Release);
+                self.exit_started.store(true, Ordering::Release);
+                if let Some(fb) = self
+                    .stop_fallback
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                {
+                    stop_child_async(&fb, first_seen + EXIT_BOUND);
+                }
+                return QuitCommandResult { accepted: true };
+            }
+        };
+        let Some(client) = client_opt else {
             return QuitCommandResult { accepted: false };
         };
         let accepted = {
-            let Some(mut o) = lock_with_deadline(&client.inner.owner, lock_deadline) else {
-                return QuitCommandResult { accepted: false };
+            let Some(mut o) =
+                lock_with_deadline_using(&client.inner.owner, lock_deadline, now_fn.as_deref())
+            else {
+                // Wedge fallback on owner (Erratum 2 §3.1).
+                let first_seen = self.record_or_get_first_starter(now);
+                self.shutting_down.store(true, Ordering::Release);
+                self.exit_started.store(true, Ordering::Release);
+                let stop_arc = Arc::clone(&client.inner.stop_state);
+                drop(client);
+                stop_child_async(&stop_arc, first_seen + EXIT_BOUND);
+                return QuitCommandResult { accepted: true };
             };
             if self.exit_started.load(Ordering::Acquire) {
                 return QuitCommandResult { accepted: false };
@@ -4074,28 +4727,30 @@ impl DesktopController {
         if accepted {
             client.inner.drain_cv.notify_all();
             let first_seen = self.record_or_get_first_starter(now);
-            let shared_lock_deadline = first_seen + EXIT_LOCK_WAIT;
+            let write_deadline = lock_deadline.min(first_seen + EXIT_BOUND);
             if let Some(mut wg) =
-                lock_with_deadline(&client.inner.write_half, shared_lock_deadline)
+                lock_with_deadline_using(&client.inner.write_half, write_deadline, now_fn.as_deref())
             {
                 let _ = wg.take();
             }
-            stop_child(&client.inner.stop_state, first_seen + EXIT_BOUND);
+            stop_child_async(&client.inner.stop_state, first_seen + EXIT_BOUND);
         }
         QuitCommandResult { accepted }
     }
 
-    /// `RunEvent::Exit`: NEVER dropped (`AM2 §6`, `L13`). Shares one `EXIT_LOCK_WAIT` (2 s) across
-    /// `client`, `owner`, and `write_half` (`H-1`); falls back to `stop_fallback` if wedged; never
-    /// extends `EXIT_BOUND` (9 s).
+    /// `RunEvent::Exit`: NEVER dropped (`Erratum 2 §3.1–§3.2`, `L13`). Shares one per-handler
+    /// `EXIT_LOCK_WAIT` (2 s) capped at `first_seen + EXIT_BOUND` across `client`, `owner`, and
+    /// `write_half`; falls back to `stop_fallback` if wedged; waits bounded by remaining `EXIT_BOUND`.
     pub fn handle_run_event_exit(&self, sink: &dyn EventSink, now: Instant) {
+        let now_fn = self.test_now_fn();
         let first_seen = self.record_or_get_first_starter(now);
-        let lock_deadline = first_seen + EXIT_LOCK_WAIT;
         let bound_deadline = first_seen + EXIT_BOUND;
+        let lock_deadline = (now + EXIT_LOCK_WAIT).min(bound_deadline);
 
         self.shutting_down.store(true, Ordering::Release);
 
-        let client_opt = lock_with_deadline(&self.client, lock_deadline).and_then(|mut g| g.take());
+        let client_opt = lock_with_deadline_using(&self.client, lock_deadline, now_fn.as_deref())
+            .and_then(|mut g| g.take());
         let mut stop_target = self
             .stop_fallback
             .lock()
@@ -4105,7 +4760,9 @@ impl DesktopController {
         if let Some(ref client) = client_opt {
             stop_target = Some(Arc::clone(&client.inner.stop_state));
             if !self.exit_started.load(Ordering::Acquire) {
-                if let Some(mut owner_g) = lock_with_deadline(&client.inner.owner, lock_deadline) {
+                if let Some(mut owner_g) =
+                    lock_with_deadline_using(&client.inner.owner, lock_deadline, now_fn.as_deref())
+                {
                     if !self.exit_started.swap(true, Ordering::AcqRel) {
                         owner_g.close_to_closed("exit", sink);
                     }
@@ -4114,7 +4771,9 @@ impl DesktopController {
                 }
             }
             client.inner.drain_cv.notify_all();
-            if let Some(mut wg) = lock_with_deadline(&client.inner.write_half, lock_deadline) {
+            if let Some(mut wg) =
+                lock_with_deadline_using(&client.inner.write_half, lock_deadline, now_fn.as_deref())
+            {
                 let _ = wg.take();
             }
         } else {
@@ -4671,6 +5330,7 @@ mod tests {
             stderr_done: Some(done_rx),
             stderr_thread,
             initialized: false,
+            skip_drop_stop: false,
         };
         let t0 = Instant::now();
         let text = spawned.drain_stderr(Duration::from_millis(120));
@@ -4934,6 +5594,7 @@ mod tests {
                 stderr_done: None,
                 stderr_thread: None,
                 initialized: true,
+                skip_drop_stop: false,
             };
             let t0 = Instant::now();
             let status = spawned.stop().expect("child exit status");
@@ -4967,6 +5628,7 @@ mod tests {
                 stderr_done: None,
                 stderr_thread: None,
                 initialized: true,
+                skip_drop_stop: false,
             };
             let t0 = Instant::now();
             let status = spawned
@@ -5064,6 +5726,7 @@ mod tests {
             stderr_done: None,
             stderr_thread: None,
             initialized: false,
+            skip_drop_stop: false,
         };
 
         let t0 = Instant::now();
@@ -5104,6 +5767,7 @@ mod tests {
             stderr_done: None,
             stderr_thread: None,
             initialized: true,
+            skip_drop_stop: false,
         };
 
         let t0 = Instant::now();
@@ -5764,19 +6428,18 @@ mod tests {
                     5 => {
                         if matches!(o.phase, LifecyclePhase::Open) {
                             turn_counter += 1;
-                            *o.pending_starts.entry("thr_1".to_string()).or_insert(0) += 1;
-                            o.pending_starts_total += 1;
+                            o.register_pending_turn_start(turn_counter, "thr_1");
                             let tid = format!("turn_{turn_counter}");
-                            o.observe_turn_notification(
+                            let _ = o.observe_turn_notification(
                                 "turn/started",
                                 &json!({"turn":{"id":tid,"threadId":"thr_1","status":"inProgress","items":[],"error":null,"startedAt":1,"completedAt":null}}),
                             );
-                            let _ = o.finish_pending_turn_start("thr_1", Some(&tid));
+                            let _ = o.finish_pending_turn_start(turn_counter, "thr_1", Some(&tid));
                         }
                     }
                     6 => {
                         if matches!(o.phase, LifecyclePhase::Open) {
-                            o.observe_turn_notification(
+                            let _ = o.observe_turn_notification(
                                 "turn/completed",
                                 &json!({"turn":{"id":format!("turn_{turn_counter}"),"threadId":"thr_1","status":"completed","items":[],"error":null,"startedAt":1,"completedAt":2}}),
                             );
@@ -6038,6 +6701,7 @@ mod tests {
             stderr_done: None,
             stderr_thread: None,
             initialized: true,
+            skip_drop_stop: false,
         };
         let fail_spawner: StopWorkerSpawner = Arc::new(|_| {
             Err(std::io::Error::new(
@@ -6046,6 +6710,7 @@ mod tests {
             ))
         });
         let stop_arc = Arc::new(Mutex::new(StopState {
+            cancel_write: None,
             cancel_stream: None,
             spawned: Some(spawned),
             in_flight: None,
@@ -6060,13 +6725,16 @@ mod tests {
         let sf_elapsed = t_sf0.elapsed();
         assert!(
             sf_elapsed < Duration::from_secs(2),
-            "real spawn-failure inline fallback must honor short caller deadline, got {sf_elapsed:?}"
+            "double spawn-failure inline last resort must return promptly without blocking, got {sf_elapsed:?}"
         );
-        assert!(shared.is_reaped(), "spawn_fail inline fallback must reap child");
         assert_eq!(shared.kill_count(), 1, "must issue exactly one kill through SharedChild");
+        assert!(
+            shared.reap_bounded(Duration::from_secs(2)).is_some(),
+            "killed child must exit after inline last resort kill()"
+        );
         unsafe {
             let rc = libc::kill(child_pid as libc::pid_t, 0);
-            assert!(rc != 0, "spawn_fail inline fallback must kill child");
+            assert!(rc != 0, "spawn_fail inline last resort must kill child");
         }
     }
 
@@ -6168,16 +6836,18 @@ mod tests {
         )
         .unwrap();
         let ep1 = c1.info.connection_epoch;
+        let c1_check = c1.clone();
         *ctrl2.client.lock().unwrap() = Some(c1);
-        thread::sleep(Duration::from_millis(80)); // wait for first peer EOF
-
-        // Home dir empty but we point MADC_HOME to tmp's parent? Instead put sock at $home/engine.sock:
-        let home = std::env::temp_dir().join(format!("madc-tl14-home-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
-        std::os::unix::fs::symlink(&tmp, home.join("engine.sock")).unwrap();
-        // Actually engine_socket_path points to home/engine.sock (direct file): wait try_engine_socket_path checks plain join on unix
-        drop(home);
+        peer.join().unwrap();
+        let eof_dl = Instant::now() + Duration::from_secs(2);
+        while c1_check.is_open() && Instant::now() < eof_dl {
+            thread::yield_now();
+        }
+        assert!(
+            !c1_check.is_open(),
+            "T-L14: first client must leave Open after peer closes"
+        );
+        drop(c1_check);
 
         // Verify direct stale check via connect_or_spawn reusing a real socket path
         let home2 = PathBuf::from(format!("/tmp/madc-tl14h-{}", std::process::id()));
@@ -6210,7 +6880,6 @@ mod tests {
         let _ = ctrl2.disconnect_engine_blocking();
         let _ = p2_done_tx.send(());
         p2.join().unwrap();
-        peer.join().unwrap();
         let _ = std::fs::remove_dir_all(&home2);
         let _ = std::fs::remove_file(&tmp);
     }
@@ -6286,13 +6955,13 @@ mod tests {
         // (6d) No double count when turn/started arrives for already-admitted turn_A; un-admitted turn_B ignored!
         {
             let mut o = client.inner.owner.lock().unwrap();
-            o.observe_turn_notification("turn/started", &json!({"turn":{"id":"turn_A","threadId":"thr_1","status":"inProgress","items":[],"error":null,"startedAt":10,"completedAt":null}}));
+            o.observe_turn_notification("turn/started", &json!({"turn":{"id":"turn_A","threadId":"thr_1","status":"inProgress","items":[],"error":null,"startedAt":10,"completedAt":null}})).unwrap();
             assert_eq!(o.guard_count(), 1, "6d: duplicate turn/started for admitted turn_A counts once");
-            o.observe_turn_notification("turn/started", &json!({"turn":{"id":"turn_B","threadId":"thr_1","status":"inProgress","items":[],"error":null,"startedAt":10,"completedAt":null}}));
+            o.observe_turn_notification("turn/started", &json!({"turn":{"id":"turn_B","threadId":"thr_1","status":"inProgress","items":[],"error":null,"startedAt":10,"completedAt":null}})).unwrap();
             assert_eq!(o.guard_count(), 1, "T-L9: un-admitted turn_B must not enter guard");
-            o.observe_turn_notification("turn/completed", &json!({"turn":{"id":"turn_B","threadId":"thr_1","status":"completed","items":[],"error":null,"startedAt":10,"completedAt":11}}));
+            o.observe_turn_notification("turn/completed", &json!({"turn":{"id":"turn_B","threadId":"thr_1","status":"completed","items":[],"error":null,"startedAt":10,"completedAt":11}})).unwrap();
             assert_eq!(o.guard_count(), 1, "T-L9: turn/completed for B must not remove A");
-            o.observe_turn_notification("turn/completed", &json!({"turn":{"id":"turn_A","threadId":"thr_1","status":"completed","items":[],"error":null,"startedAt":10,"completedAt":11}}));
+            o.observe_turn_notification("turn/completed", &json!({"turn":{"id":"turn_A","threadId":"thr_1","status":"completed","items":[],"error":null,"startedAt":10,"completedAt":11}})).unwrap();
             assert_eq!(o.guard_count(), 0, "6c/6d: turn/completed for A returns guard to zero");
         }
 
@@ -6325,11 +6994,10 @@ mod tests {
         // Pre-response turn/started + turn/completed buffered for matching single pending start
         {
             let mut o = client.inner.owner.lock().unwrap();
-            *o.pending_starts.entry("thr_buf".to_string()).or_insert(0) += 1;
-            o.pending_starts_total += 1;
-            o.observe_turn_notification("turn/completed", &json!({"turn":{"id":"turn_fast","threadId":"thr_buf","status":"completed","items":[],"error":null,"startedAt":1,"completedAt":2}}));
+            o.register_pending_turn_start(700, "thr_buf");
+            o.observe_turn_notification("turn/completed", &json!({"turn":{"id":"turn_fast","threadId":"thr_buf","status":"completed","items":[],"error":null,"startedAt":1,"completedAt":2}})).unwrap();
             assert_eq!(o.guard_count(), 1);
-            o.finish_pending_turn_start("thr_buf", Some("turn_fast"))
+            o.finish_pending_turn_start(700, "thr_buf", Some("turn_fast"))
                 .expect("fresh turn_fast admitted");
             assert_eq!(o.guard_count(), 0, "buffered turn/completed must reconcile guard to 0 upon admission");
         }
@@ -6340,15 +7008,14 @@ mod tests {
             {
                 let mut o = o_arc.lock().unwrap();
                 o.phase = LifecyclePhase::Open;
-                *o.pending_starts.entry("thr_r".to_string()).or_insert(0) += 1;
-                o.pending_starts_total += 1;
+                o.register_pending_turn_start(701, "thr_r");
             }
             let barrier = Arc::new(std::sync::Barrier::new(3));
             let o1 = Arc::clone(&o_arc);
             let b1 = Arc::clone(&barrier);
             let t1 = thread::spawn(move || {
                 b1.wait();
-                let _ = o1.lock().unwrap().finish_pending_turn_start("thr_r", Some("turn_r"));
+                let _ = o1.lock().unwrap().finish_pending_turn_start(701, "thr_r", Some("turn_r"));
             });
             let o2 = Arc::clone(&o_arc);
             let b2 = Arc::clone(&barrier);
@@ -6493,121 +7160,143 @@ mod tests {
             "must check exit_started before guard"
         );
 
-        // 2. Wedge test: holding client lock > 2 s -> Exit expires EXIT_LOCK_WAIT at 2 s and stops
-        //    the EOF-ignoring child via stop_fallback within EXIT_BOUND (2 s wait + 7 s grace = 9 s).
-        let mut c_wedge = Command::new("/bin/sh")
-            .arg("-c")
-            .arg("cat; exec sleep 40")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let wedge_pid = c_wedge.id();
-        let wedge_stdin = c_wedge.stdin.take();
-        let ctrl_w = Arc::new(DesktopController::new());
-        let stop_wedge = Arc::new(Mutex::new(StopState {
-            cancel_stream: None,
-            spawned: Some(SpawnedServe {
-                child: SharedChild::new(c_wedge),
-                stdin: wedge_stdin,
-                stderr_buf: Arc::new(Mutex::new(String::new())),
-                stderr_done: None,
-                stderr_thread: None,
-                initialized: true,
-            }),
-            in_flight: None,
-            reader_done: Arc::new(AtomicBool::new(true)),
-            hooks: None,
-        }));
-        *ctrl_w.stop_fallback.lock().unwrap() = Some(Arc::clone(&stop_wedge));
+        // 2 & 3. Run the wedged-lock test and the stalled-L7 test concurrently with real current
+        //    clocks (no backdated Instant) so both enforce the real EXIT_BOUND = 9 s in ~9.1 s wall time.
+        let sink_w = Arc::clone(&sink);
+        let h_wedge = thread::spawn(move || {
+            let mut c_wedge = Command::new("/bin/sh")
+                .arg("-c")
+                .arg("cat; exec sleep 40")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let wedge_pid = c_wedge.id();
+            let wedge_stdin = c_wedge.stdin.take();
+            let ctrl_w = Arc::new(DesktopController::new());
+            let stop_wedge = Arc::new(Mutex::new(StopState {
+                cancel_write: None,
+                cancel_stream: None,
+                spawned: Some(SpawnedServe {
+                    child: SharedChild::new(c_wedge),
+                    stdin: wedge_stdin,
+                    stderr_buf: Arc::new(Mutex::new(String::new())),
+                    stderr_done: None,
+                    stderr_thread: None,
+                    initialized: true,
+                    skip_drop_stop: false,
+                }),
+                in_flight: None,
+                reader_done: Arc::new(AtomicBool::new(true)),
+                hooks: None,
+            }));
+            *ctrl_w.stop_fallback.lock().unwrap() = Some(Arc::clone(&stop_wedge));
 
-        // Hold ctrl_w.client for 2.5 s while Exit starts -> Exit expires EXIT_LOCK_WAIT at 2s and stops via stop_fallback!
-        let hold_g = ctrl_w.client.lock().unwrap();
-        let t_exit0 = Instant::now();
-        ctrl_w.handle_run_event_exit(&*sink, t_exit0);
-        let elapsed_w = t_exit0.elapsed();
-        drop(hold_g);
-        assert!(
-            elapsed_w >= Duration::from_millis(8500) && elapsed_w <= Duration::from_millis(10_500),
-            "T-L13 wedge bound must finish within EXIT_BOUND (2s lock wait + 7s kill grace = 9s), got {elapsed_w:?}"
-        );
-        unsafe {
-            let mut st: libc::c_int = 0;
-            let _ = libc::waitpid(wedge_pid as libc::pid_t, &mut st, libc::WNOHANG);
-            let mut alive = libc::kill(wedge_pid as libc::pid_t, 0) == 0;
-            if alive {
-                thread::sleep(Duration::from_millis(50));
+            let hold_g = ctrl_w.client.lock().unwrap();
+            let t_exit0 = Instant::now();
+            ctrl_w.handle_run_event_exit(&*sink_w, t_exit0);
+            let elapsed_w = t_exit0.elapsed();
+            drop(hold_g);
+            assert!(
+                elapsed_w >= Duration::from_millis(8500) && elapsed_w <= Duration::from_millis(10_500),
+                "T-L13 wedge bound must finish within EXIT_BOUND (2s lock wait + 7s kill grace = 9s), got {elapsed_w:?}"
+            );
+            unsafe {
+                let mut st: libc::c_int = 0;
                 let _ = libc::waitpid(wedge_pid as libc::pid_t, &mut st, libc::WNOHANG);
-                alive = libc::kill(wedge_pid as libc::pid_t, 0) == 0;
-            }
-            assert!(!alive, "wedged child must be dead");
-        }
-        assert!(ctrl_w.shutting_down.load(Ordering::Acquire));
-        assert!(ctrl_w.exit_started.load(Ordering::Acquire));
-
-        // 3. Stalled L7 test: L7 runs on worker thread (distinct ThreadId), owner remains unlocked during L7,
-        //    and stalled L7 past EXIT_BOUND kills child via SharedChild at deadline.
-        let main_tid = thread::current().id();
-        let l7_tid_rec: Arc<Mutex<Option<thread::ThreadId>>> = Arc::new(Mutex::new(None));
-        let l7_tid_c = Arc::clone(&l7_tid_rec);
-        let owner_check = Arc::new(Mutex::new(ClientOwner::new(88)));
-        owner_check.lock().unwrap().phase = LifecyclePhase::Open;
-
-        let mut c_stall = Command::new("/bin/sh")
-            .arg("-c")
-            .arg("cat; exec sleep 40")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let stall_pid = c_stall.id();
-        let stall_stdin = c_stall.stdin.take();
-        let stall_shared = SharedChild::new(c_stall);
-        let stop_stall = Arc::new(Mutex::new(StopState {
-            cancel_stream: None,
-            spawned: Some(SpawnedServe {
-                child: stall_shared.clone(),
-                stdin: stall_stdin,
-                stderr_buf: Arc::new(Mutex::new(String::new())),
-                stderr_done: None,
-                stderr_thread: None,
-                initialized: true,
-            }),
-            in_flight: None,
-            reader_done: Arc::new(AtomicBool::new(true)),
-            hooks: Some(Arc::new(TestStopHooks {
-                delay_l7: Some(Duration::from_secs(12)), // exceeds EXIT_BOUND
-                on_l7_thread: Some(Arc::new(move |tid| {
-                    *l7_tid_c.lock().unwrap() = Some(tid);
-                })),
-                ..Default::default()
-            })),
-        }));
-        let ctrl_s = DesktopController::new();
-        *ctrl_s.stop_fallback.lock().unwrap() = Some(Arc::clone(&stop_stall));
-        let t_s0 = Instant::now();
-        assert!(owner_check.try_lock().is_ok());
-        ctrl_s.handle_run_event_exit(&*sink, t_s0 - Duration::from_secs(7)); // only 2s left in 9s bound
-        let elapsed_s = t_s0.elapsed();
-        assert!(elapsed_s >= Duration::from_millis(1800) && elapsed_s <= Duration::from_millis(2900), "got {elapsed_s:?}");
-        assert_ne!(*l7_tid_rec.lock().unwrap(), Some(main_tid), "T-L13: L7 must NOT run on CloseRequested/event-loop thread");
-        assert_eq!(stall_shared.kill_count(), 1, "stalled L7 expiry must kill exactly once through SharedChild");
-        unsafe {
-            let mut st: libc::c_int = 0;
-            let deadline_reap = Instant::now() + Duration::from_millis(250);
-            let mut dead = false;
-            while Instant::now() < deadline_reap {
-                let w = libc::waitpid(stall_pid as libc::pid_t, &mut st, libc::WNOHANG);
-                if w == stall_pid as libc::pid_t || libc::kill(stall_pid as libc::pid_t, 0) != 0 {
-                    dead = true;
-                    break;
+                let mut alive = libc::kill(wedge_pid as libc::pid_t, 0) == 0;
+                if alive {
+                    thread::sleep(Duration::from_millis(50));
+                    let _ = libc::waitpid(wedge_pid as libc::pid_t, &mut st, libc::WNOHANG);
+                    alive = libc::kill(wedge_pid as libc::pid_t, 0) == 0;
                 }
-                thread::sleep(Duration::from_millis(10));
+                assert!(!alive, "wedged child must be dead");
             }
-            assert!(dead, "stalled L7 expiry must SIGKILL child");
-        }
+            assert!(ctrl_w.shutting_down.load(Ordering::Acquire));
+            assert!(ctrl_w.exit_started.load(Ordering::Acquire));
+        });
+
+        let sink_s = Arc::clone(&sink);
+        let h_stall = thread::spawn(move || {
+            let caller_tid = thread::current().id();
+            let l7_tid_rec: Arc<Mutex<Option<thread::ThreadId>>> = Arc::new(Mutex::new(None));
+            let l7_tid_c = Arc::clone(&l7_tid_rec);
+            let owner_check = Arc::new(Mutex::new(ClientOwner::new(88)));
+            owner_check.lock().unwrap().phase = LifecyclePhase::Open;
+
+            let mut c_stall = Command::new("/bin/sh")
+                .arg("-c")
+                .arg("cat; exec sleep 40")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let stall_pid = c_stall.id();
+            let stall_stdin = c_stall.stdin.take();
+            let stall_shared = SharedChild::new(c_stall);
+            let stop_stall = Arc::new(Mutex::new(StopState {
+                cancel_write: None,
+                cancel_stream: None,
+                spawned: Some(SpawnedServe {
+                    child: stall_shared.clone(),
+                    stdin: stall_stdin,
+                    stderr_buf: Arc::new(Mutex::new(String::new())),
+                    stderr_done: None,
+                    stderr_thread: None,
+                    initialized: true,
+                    skip_drop_stop: false,
+                }),
+                in_flight: None,
+                reader_done: Arc::new(AtomicBool::new(true)),
+                hooks: Some(Arc::new(TestStopHooks {
+                    delay_l7: Some(Duration::from_secs(12)), // exceeds EXIT_BOUND
+                    on_l7_thread: Some(Arc::new(move |tid| {
+                        *l7_tid_c.lock().unwrap() = Some(tid);
+                    })),
+                    ..Default::default()
+                })),
+            }));
+            let ctrl_s = DesktopController::new();
+            *ctrl_s.stop_fallback.lock().unwrap() = Some(Arc::clone(&stop_stall));
+            let t_s0 = Instant::now();
+            assert!(owner_check.try_lock().is_ok());
+            // G-M1 audit: real current Instant (no backdated clock); enforces full EXIT_BOUND = 9 s.
+            ctrl_s.handle_run_event_exit(&*sink_s, t_s0);
+            let elapsed_s = t_s0.elapsed();
+            assert!(
+                elapsed_s >= Duration::from_millis(8500) && elapsed_s <= Duration::from_millis(10_500),
+                "T-L13 stalled L7 must expire at real EXIT_BOUND (9 s), got {elapsed_s:?}"
+            );
+            assert_ne!(
+                *l7_tid_rec.lock().unwrap(),
+                Some(caller_tid),
+                "T-L13: L7 must NOT run on CloseRequested/event-loop thread"
+            );
+            assert_eq!(
+                stall_shared.kill_count(),
+                1,
+                "stalled L7 expiry must kill exactly once through SharedChild"
+            );
+            unsafe {
+                let mut st: libc::c_int = 0;
+                let deadline_reap = Instant::now() + Duration::from_millis(250);
+                let mut dead = false;
+                while Instant::now() < deadline_reap {
+                    let w = libc::waitpid(stall_pid as libc::pid_t, &mut st, libc::WNOHANG);
+                    if w == stall_pid as libc::pid_t || libc::kill(stall_pid as libc::pid_t, 0) != 0 {
+                        dead = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert!(dead, "stalled L7 expiry must SIGKILL child");
+            }
+        });
+
+        h_wedge.join().unwrap();
+        h_stall.join().unwrap();
 
         // 4. Allow -> Exit and confirm_quit -> Exit coalesce and emit exactly 1 terminal
         let tmp = std::env::temp_dir().join(format!("madc-tl13-allow-{}.sock", std::process::id()));
@@ -6724,6 +7413,7 @@ mod tests {
                 stderr_done: None,
                 stderr_thread: None,
                 initialized: true,
+                skip_drop_stop: false,
             };
 
             let sink = Arc::new(TestSink::default());
@@ -6852,9 +7542,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn real_spawn_failure_fallback_covers_all_callers_and_respects_deadline_h2() {
-        fn run_spawn_fail_caller(caller: &'static str) {
+        // Covers Erratum 2 §3.4 Tier 2 (fallback thread on single spawn failure) AND Tier 3
+        // (non-blocking inline last resort on double spawn failure) across all callers with real
+        // current `Instant::now()` (G-M1) and real Unix cancel pipe + shutdown (Erratum 1).
+        fn run_spawn_fail_caller(
+            caller: &'static str,
+            hold_owner_30ms: bool,
+            fail_both_spawns: bool,
+        ) {
             let tmp = std::env::temp_dir().join(format!(
-                "madc-h2-{caller}-{}.sock",
+                "madc-h2-{caller}-{}-{}-{}.sock",
+                if hold_owner_30ms { "contend" } else { "clean" },
+                if fail_both_spawns { "t3" } else { "t2" },
                 std::process::id()
             ));
             let _ = std::fs::remove_file(&tmp);
@@ -6885,11 +7584,15 @@ mod tests {
                 let _ = peer_done_rx.recv_timeout(Duration::from_secs(10));
             });
 
-            // EOF-ignoring child: if fallback ignored caller's deadline and used 7 s grace, this
-            // test would take >= 7 s and fail the deadline assertion.
+            let ignore_eof = caller == "disconnect_engine" || fail_both_spawns;
+            let child_cmd = if ignore_eof {
+                "cat >/dev/null; exec sleep 40"
+            } else {
+                "cat >/dev/null; exit 0"
+            };
             let mut child = Command::new("/bin/sh")
                 .arg("-c")
-                .arg("cat >/dev/null; exec sleep 40")
+                .arg(child_cmd)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -6905,52 +7608,104 @@ mod tests {
                 stderr_done: None,
                 stderr_thread: None,
                 initialized: true,
+                skip_drop_stop: false,
             };
 
-            let fallback_ran = Arc::new(AtomicBool::new(false));
-            let locks_free_in_fallback = Arc::new(AtomicBool::new(false));
+            let fallback_thread_ran = Arc::new(AtomicBool::new(false));
+            let last_resort_ran = Arc::new(AtomicBool::new(false));
+            let locks_free = Arc::new(AtomicBool::new(false));
+            let pipe_written = Arc::new(AtomicBool::new(false));
+            let shutdown_ran = Arc::new(AtomicBool::new(false));
+            let grace_polls = Arc::new(AtomicU64::new(0));
             let stop_arc_holder: Arc<Mutex<Option<Arc<Mutex<StopState>>>>> =
                 Arc::new(Mutex::new(None));
             let owner_arc_holder: Arc<Mutex<Option<Arc<Mutex<ClientOwner>>>>> =
                 Arc::new(Mutex::new(None));
 
-            let fallback_ran_c = Arc::clone(&fallback_ran);
-            let locks_free_c = Arc::clone(&locks_free_in_fallback);
-            let stop_h = Arc::clone(&stop_arc_holder);
-            let owner_h = Arc::clone(&owner_arc_holder);
-            let fail_spawner: StopWorkerSpawner = Arc::new(|_| {
-                Err(std::io::Error::new(
-                    ErrorKind::WouldBlock,
-                    "injected OS thread spawn failure",
-                ))
+            let spawn_attempts = Arc::new(AtomicU64::new(0));
+            let spawn_attempts_c = Arc::clone(&spawn_attempts);
+            let spawner: StopWorkerSpawner = Arc::new(move |f| {
+                let n = spawn_attempts_c.fetch_add(1, Ordering::AcqRel);
+                if n == 0 || fail_both_spawns {
+                    Err(std::io::Error::new(
+                        ErrorKind::WouldBlock,
+                        "injected OS thread spawn failure",
+                    ))
+                } else {
+                    thread::Builder::new()
+                        .name("madc-l7-stop-fallback-test".to_string())
+                        .spawn(f)
+                }
             });
+
             let caller_tid = thread::current().id();
-            let ran_on_caller = Arc::new(AtomicBool::new(false));
-            let ran_on_caller_c = Arc::clone(&ran_on_caller);
+            let l7_tid_rec: Arc<Mutex<Option<thread::ThreadId>>> = Arc::new(Mutex::new(None));
+            let l7_tid_c = Arc::clone(&l7_tid_rec);
+            let fb_ran_c = Arc::clone(&fallback_thread_ran);
+            let lr_ran_c = Arc::clone(&last_resort_ran);
+            let locks_free_c1 = Arc::clone(&locks_free);
+            let locks_free_c2 = Arc::clone(&locks_free);
+            let stop_h1 = Arc::clone(&stop_arc_holder);
+            let owner_h1 = Arc::clone(&owner_arc_holder);
+            let stop_h2 = Arc::clone(&stop_arc_holder);
+            let owner_h2 = Arc::clone(&owner_arc_holder);
+            let pipe_c = Arc::clone(&pipe_written);
+            let shut_c = Arc::clone(&shutdown_ran);
+            let grace_c = Arc::clone(&grace_polls);
 
             let hooks = Arc::new(TestStopHooks {
-                spawner: Some(fail_spawner),
+                spawner: Some(spawner),
                 on_l7_thread: Some(Arc::new(move |tid| {
-                    if tid == caller_tid {
-                        ran_on_caller_c.store(true, Ordering::Release);
-                    }
+                    *l7_tid_c.lock().unwrap() = Some(tid);
                 })),
-                on_inline_fallback: Some(Arc::new(move || {
-                    fallback_ran_c.store(true, Ordering::Release);
+                on_fallback_thread: Some(Arc::new(move |tid| {
+                    assert_ne!(tid, caller_tid, "Tier 2 fallback thread must differ from caller");
+                    fb_ran_c.store(true, Ordering::Release);
                     let dl = Instant::now() + Duration::from_millis(50);
-                    let stop_ok = stop_h
+                    let stop_ok = stop_h1
                         .lock()
                         .unwrap()
                         .as_ref()
                         .is_some_and(|s| lock_with_deadline(s, dl).is_some());
-                    let owner_ok = owner_h
+                    let owner_ok = owner_h1
                         .lock()
                         .unwrap()
                         .as_ref()
                         .is_some_and(|o| lock_with_deadline(o, dl).is_some());
                     if stop_ok && owner_ok {
-                        locks_free_c.store(true, Ordering::Release);
+                        locks_free_c1.store(true, Ordering::Release);
                     }
+                })),
+                on_inline_last_resort: Some(Arc::new(move |tid| {
+                    assert_eq!(tid, caller_tid, "Tier 3 last resort runs inline on caller thread");
+                    lr_ran_c.store(true, Ordering::Release);
+                    let dl = Instant::now() + Duration::from_millis(50);
+                    let stop_ok = stop_h2
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|s| lock_with_deadline(s, dl).is_some());
+                    let owner_ok = owner_h2
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|o| lock_with_deadline(o, dl).is_some());
+                    if stop_ok && owner_ok {
+                        locks_free_c2.store(true, Ordering::Release);
+                    }
+                })),
+                on_cancel_pipe_write: Some(Arc::new(move |res| {
+                    if res.is_ok() {
+                        pipe_c.store(true, Ordering::Release);
+                    }
+                })),
+                on_shutdown: Some(Arc::new(move |res| {
+                    if res.is_ok() {
+                        shut_c.store(true, Ordering::Release);
+                    }
+                })),
+                on_grace_poll_or_sleep: Some(Arc::new(move || {
+                    grace_c.fetch_add(1, Ordering::AcqRel);
                 })),
                 ..Default::default()
             });
@@ -6969,12 +7724,11 @@ mod tests {
             let ctrl = DesktopController::new();
             ctrl.set_client_for_test(client.clone());
 
-            // Use a short remaining deadline (~350 ms) so fixed 7 s grace fails immediately.
+            // G-M1: Always drive *_at / handle_run_event_exit with a real current `Instant::now()`.
             let t0 = Instant::now();
             match caller {
                 "allow_only" => {
-                    let dec = ctrl
-                        .handle_close_or_exit_at(&*sink, t0 - (EXIT_BOUND - Duration::from_millis(350)));
+                    let dec = ctrl.handle_close_or_exit_at(&*sink, Instant::now());
                     assert_eq!(dec, CloseDecision::AllowExit);
                 }
                 "confirm_quit_only" => {
@@ -6985,52 +7739,142 @@ mod tests {
                         .unwrap()
                         .in_flight_turn_ids
                         .insert("turn_h2".into(), "thr_h2".into());
-                    let req_now = t0 - (EXIT_BOUND - Duration::from_millis(350));
+
+                    let mut holder_jh: Option<thread::JoinHandle<()>> = None;
+                    if hold_owner_30ms {
+                        let owner_c = Arc::clone(&client.inner.owner);
+                        let (locked_tx, locked_rx) = mpsc::sync_channel::<()>(1);
+                        holder_jh = Some(thread::spawn(move || {
+                            let _g = owner_c.lock().unwrap();
+                            let _ = locked_tx.send(());
+                            thread::sleep(Duration::from_millis(30));
+                        }));
+                        locked_rx.recv().unwrap();
+                    }
                     let CloseDecision::PreventQuitRequested { epoch, request_id } =
-                        ctrl.handle_close_or_exit_at(&*sink, req_now)
+                        ctrl.handle_close_or_exit_at(&*sink, Instant::now())
                     else {
                         panic!("expected PreventQuitRequested");
                     };
-                    assert!(ctrl.confirm_quit_at(epoch, request_id, &*sink, req_now).accepted);
+                    if let Some(jh) = holder_jh.take() {
+                        jh.join().unwrap();
+                    }
+
+                    if hold_owner_30ms {
+                        let owner_c = Arc::clone(&client.inner.owner);
+                        let (locked_tx, locked_rx) = mpsc::sync_channel::<()>(1);
+                        holder_jh = Some(thread::spawn(move || {
+                            let _g = owner_c.lock().unwrap();
+                            let _ = locked_tx.send(());
+                            thread::sleep(Duration::from_millis(30));
+                        }));
+                        locked_rx.recv().unwrap();
+                    }
+                    assert!(
+                        ctrl.confirm_quit_at(epoch, request_id, &*sink, Instant::now())
+                            .accepted,
+                        "G-M1: confirm_quit_at with real clock must succeed across 30 ms owner contention"
+                    );
+                    if let Some(jh) = holder_jh {
+                        jh.join().unwrap();
+                    }
                 }
                 "disconnect_engine" => {
                     client.close_and_stop("disconnect", t0 + Duration::from_millis(350));
                 }
                 "exit" => {
-                    ctrl.handle_run_event_exit(&*sink, t0 - (EXIT_BOUND - Duration::from_millis(350)));
+                    ctrl.handle_run_event_exit(&*sink, Instant::now());
                 }
                 _ => unreachable!(),
             }
             let elapsed = t0.elapsed();
 
-            assert!(
-                fallback_ran.load(Ordering::Acquire),
-                "H-2 ({caller}): real Err spawn-failure branch must execute"
-            );
-            assert!(
-                ran_on_caller.load(Ordering::Acquire),
-                "H-2 ({caller}): fallback must run inline on caller's thread"
-            );
-            assert!(
-                locks_free_in_fallback.load(Ordering::Acquire),
-                "H-2 ({caller}): stop_state and owner locks must NOT be held during inline fallback"
-            );
-            assert!(
-                elapsed < Duration::from_secs(2),
-                "H-2 ({caller}): must honor caller's 350ms deadline (not fixed 7 s grace), got {elapsed:?}"
-            );
-            assert!(
-                shared.is_reaped(),
-                "H-2 ({caller}): child must be killed and reaped"
-            );
             assert_eq!(
-                shared.kill_count(),
-                1,
-                "H-2 ({caller}): kill must be issued exactly once"
+                spawn_attempts.load(Ordering::Acquire),
+                2,
+                "H-2 ({caller}, t3={fail_both_spawns}): must attempt worker then fallback spawn"
             );
-            // Calling kill_once again after reap must be a no-op (no signal after reap).
-            assert!(!shared.kill_once(), "H-2 ({caller}): must never signal after reap");
-            assert_eq!(shared.kill_count(), 1);
+
+            if fail_both_spawns {
+                assert!(
+                    last_resort_ran.load(Ordering::Acquire),
+                    "H-2 ({caller}): Tier 3 inline last resort must run when both spawns fail"
+                );
+                assert!(
+                    !fallback_thread_ran.load(Ordering::Acquire),
+                    "H-2 ({caller}): fallback thread must not run when both spawns fail"
+                );
+                assert_eq!(
+                    grace_polls.load(Ordering::Acquire),
+                    0,
+                    "H-2 ({caller}): Tier 3 inline last resort must NEVER enter grace poll/sleep"
+                );
+                assert!(
+                    elapsed < Duration::from_millis(500),
+                    "H-2 ({caller}): Tier 3 inline last resort must return promptly, got {elapsed:?}"
+                );
+                assert_eq!(
+                    shared.kill_count(),
+                    1,
+                    "H-2 ({caller}): Tier 3 inline last resort must issue exactly one lock-guarded kill()"
+                );
+                assert!(
+                    shared.reap_bounded(Duration::from_secs(2)).is_some(),
+                    "H-2 ({caller}): killed child must terminate"
+                );
+            } else {
+                // Tier 2: dedicated fallback thread runs asynchronously for non-waiting starters.
+                let wait_by = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < wait_by
+                    && (!shared.is_reaped() || !fallback_thread_ran.load(Ordering::Acquire))
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    fallback_thread_ran.load(Ordering::Acquire),
+                    "H-2 ({caller}): Tier 2 fallback thread must run when worker spawn fails once"
+                );
+                assert!(
+                    !last_resort_ran.load(Ordering::Acquire),
+                    "H-2 ({caller}): Tier 3 inline last resort must not run when Tier 2 succeeds"
+                );
+                assert_ne!(
+                    *l7_tid_rec.lock().unwrap(),
+                    Some(caller_tid),
+                    "H-2 ({caller}): Tier 2 fallback must not run on caller thread"
+                );
+                assert!(
+                    elapsed < Duration::from_secs(2),
+                    "H-2 ({caller}): must honor caller deadline, got {elapsed:?}"
+                );
+                assert!(
+                    shared.is_reaped(),
+                    "H-2 ({caller}): Tier 2 fallback thread must stop and reap child"
+                );
+                let expected_kills = if ignore_eof { 1 } else { 0 };
+                assert_eq!(
+                    shared.kill_count(),
+                    expected_kills,
+                    "H-2 ({caller}): unexpected kill count"
+                );
+            }
+
+            assert!(
+                locks_free.load(Ordering::Acquire),
+                "H-2 ({caller}): stop_state and owner locks must NOT be held during fallback"
+            );
+            assert!(
+                pipe_written.load(Ordering::Acquire),
+                "H-2 ({caller}): cancel-pipe write must run on fallback path (Erratum 1 & Erratum 2 §3.4)"
+            );
+            assert!(
+                shutdown_ran.load(Ordering::Acquire),
+                "H-2 ({caller}): shutdown(Shutdown::Both) must run on fallback path"
+            );
+            assert!(
+                !shared.kill_once(),
+                "H-2 ({caller}): must never signal after reap"
+            );
             unsafe {
                 assert_ne!(
                     libc::kill(child_pid as libc::pid_t, 0),
@@ -7041,11 +7885,11 @@ mod tests {
 
             let wait_reader = Instant::now() + Duration::from_secs(2);
             while Instant::now() < wait_reader && !client.reader_done() {
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(5));
             }
             assert!(
                 client.reader_done(),
-                "H-2 ({caller}): shutdown(Shutdown::Both) must wake blocked reader"
+                "H-2 ({caller}, t3={fail_both_spawns}): cancel pipe + shutdown must wake blocked reader"
             );
 
             let _ = peer_done_tx.send(());
@@ -7054,10 +7898,15 @@ mod tests {
         }
 
         for caller in ["allow_only", "confirm_quit_only", "disconnect_engine", "exit"] {
-            run_spawn_fail_caller(caller);
+            run_spawn_fail_caller(caller, false, false);
+            run_spawn_fail_caller(caller, false, true);
         }
+        // G-M1 deterministic regression: hold owner lock ~30 ms from another thread while
+        // requesting & confirming quit with the real clock -> PreventQuitRequested + accepted == true.
+        run_spawn_fail_caller("confirm_quit_only", true, false);
+        run_spawn_fail_caller("confirm_quit_only", true, true);
 
-        // Already-exited child must NOT receive SIGKILL in spawn-failure fallback.
+        // Already-exited child must NOT receive SIGKILL in inline last resort.
         let mut quick = Command::new("/bin/sh")
             .arg("-c")
             .arg("exit 0")
@@ -7068,12 +7917,12 @@ mod tests {
             .unwrap();
         let quick_stdin = quick.stdin.take();
         let quick_shared = SharedChild::new(quick);
-        // Wait until process exits and is reaped BEFORE fallback runs.
         assert!(quick_shared.reap_bounded(Duration::from_secs(2)).is_some());
         let fail_spawner: StopWorkerSpawner = Arc::new(|_| {
             Err(std::io::Error::new(ErrorKind::WouldBlock, "spawn fail"))
         });
         let stop_arc = Arc::new(Mutex::new(StopState {
+            cancel_write: None,
             cancel_stream: None,
             spawned: Some(SpawnedServe {
                 child: quick_shared.clone(),
@@ -7082,6 +7931,7 @@ mod tests {
                 stderr_done: None,
                 stderr_thread: None,
                 initialized: true,
+                skip_drop_stop: false,
             }),
             in_flight: None,
             reader_done: Arc::new(AtomicBool::new(true)),
@@ -7134,6 +7984,7 @@ mod tests {
             stderr_done: None,
             stderr_thread: None,
             initialized: true,
+            skip_drop_stop: false,
         };
         let hooks = Arc::new(TestStopHooks {
             delay_l7: Some(Duration::from_millis(1200)),
@@ -7175,67 +8026,106 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn buffered_turn_events_bounded_cleared_and_duplicate_turn_id_f2_m2() {
-        // 1. Bound: MAX_BUFFERED_TURN_EVENTS_PER_START (16) distinct (turn_id, kind) entries,
-        //    deduplicated, dropping newest + counting drops on overflow.
-        assert_eq!(MAX_BUFFERED_TURN_EVENTS_PER_START, 16);
+        // Erratum 2 §6 (T-L9, T-L9b):
+        // 1. One entry per pending start keyed by JSON-RPC request id; holds at most one turn_id
+        //    plus `started` and `completed` flags (no list of ids).
         let mut o = ClientOwner::new(1);
         o.phase = LifecyclePhase::Open;
-        *o.pending_starts.entry("thr_b".to_string()).or_insert(0) += 1;
-        o.pending_starts_total += 1;
-        for i in 0..25 {
-            o.observe_turn_notification(
+        o.register_pending_turn_start(101, "thr_b");
+        assert_eq!(o.pre_id_buffers.len(), 1);
+
+        // Same turn.id updates flags idempotently (no error, no list growth).
+        assert!(o
+            .observe_turn_notification(
                 "turn/started",
-                &json!({"turn":{"id":format!("t_{i}"),"threadId":"thr_b","status":"inProgress","items":[],"error":null,"startedAt":1,"completedAt":null}}),
-            );
-        }
-        // Duplicate of an already-buffered entry must not count as overflow drop or duplicate.
+                &json!({"turn":{"id":"t_0","threadId":"thr_b","status":"inProgress","items":[],"error":null,"startedAt":1,"completedAt":null}}),
+            )
+            .is_ok());
+        assert!(o
+            .observe_turn_notification(
+                "turn/started",
+                &json!({"turn":{"id":"t_0","threadId":"thr_b","status":"inProgress","items":[],"error":null,"startedAt":1,"completedAt":null}}),
+            )
+            .is_ok());
+        assert!(o
+            .observe_turn_notification(
+                "turn/completed",
+                &json!({"turn":{"id":"t_0","threadId":"thr_b","status":"completed","items":[],"error":null,"startedAt":1,"completedAt":2}}),
+            )
+            .is_ok());
+        let entry = o.pre_id_buffers.get(&101).unwrap();
+        assert_eq!(entry.turn_id.as_deref(), Some("t_0"));
+        assert!(entry.started && entry.completed);
+
+        // Overflow (Erratum 2 §6 item 4 / T-L9b): a notification with a DIFFERENT turn.id for the
+        // same entry is F2 (`invalid-frame`) — never overwrites, never drops silently, never grows a list.
+        let ov_err = o
+            .observe_turn_notification(
+                "turn/started",
+                &json!({"turn":{"id":"t_other","threadId":"thr_b","status":"inProgress","items":[],"error":null,"startedAt":2,"completedAt":null}}),
+            )
+            .expect_err("T-L9b: different turn.id for same pending start entry must be F2");
+        assert!(ov_err.contains("invalid-frame"), "got: {ov_err}");
+        assert_eq!(
+            o.pre_id_buffers.get(&101).unwrap().turn_id.as_deref(),
+            Some("t_0"),
+            "T-L9b: overflow must not overwrite held turn_id"
+        );
+
+        // Clear on refusal/error.
+        assert!(o.finish_pending_turn_start(101, "thr_b", None).is_ok());
+        assert!(o.pre_id_buffers.is_empty());
+
+        // Mismatched response id drops buffered events without changing guard; clears entry.
+        o.register_pending_turn_start(102, "thr_b");
+        o.observe_turn_notification(
+            "turn/completed",
+            &json!({"turn":{"id":"t_mismatch","threadId":"thr_b","status":"completed","items":[],"error":null,"startedAt":1,"completedAt":2}}),
+        )
+        .unwrap();
+        assert!(o.finish_pending_turn_start(102, "thr_b", Some("t_ok")).is_ok());
+        assert!(o.pre_id_buffers.is_empty());
+        assert_eq!(
+            o.guard_count(),
+            1,
+            "mismatched buffered turn_id must be dropped and leave admitted t_ok in flight"
+        );
+
+        // Reply admitting a turn.id held by ANOTHER pending start's buffer entry -> F2 (`Erratum 2 §6` item 5).
+        o.register_pending_turn_start(103, "thr_x");
+        o.register_pending_turn_start(104, "thr_y");
         o.observe_turn_notification(
             "turn/started",
-            &json!({"turn":{"id":"t_0","threadId":"thr_b","status":"inProgress","items":[],"error":null,"startedAt":1,"completedAt":null}}),
-        );
-        let buf = o.buffered_turn_events.get("thr_b").unwrap();
-        assert_eq!(buf.len(), MAX_BUFFERED_TURN_EVENTS_PER_START);
-        assert_eq!(buf[0], ("t_0".to_string(), "started"));
-        assert_eq!(buf[15], ("t_15".to_string(), "started"));
-        assert_eq!(o.dropped_buffered_turn_events, 9);
-
-        // Clear on refusal/error/admission/leaving Open.
-        assert!(o.finish_pending_turn_start("thr_b", None).is_ok());
-        assert!(o.buffered_turn_events.is_empty());
-
-        *o.pending_starts.entry("thr_b".to_string()).or_insert(0) += 1;
-        o.pending_starts_total += 1;
-        o.observe_turn_notification(
-            "turn/started",
-            &json!({"turn":{"id":"t_ok","threadId":"thr_b","status":"inProgress","items":[],"error":null,"startedAt":1,"completedAt":null}}),
-        );
-        assert!(o.finish_pending_turn_start("thr_b", Some("t_ok")).is_ok());
-        assert!(o.buffered_turn_events.is_empty());
+            &json!({"turn":{"id":"t_held_by_y","threadId":"thr_y","status":"inProgress","items":[],"error":null,"startedAt":1,"completedAt":null}}),
+        )
+        .unwrap();
+        let held_err = o
+            .finish_pending_turn_start(103, "thr_x", Some("t_held_by_y"))
+            .expect_err("T-L9: response id held by another pending start's entry must be F2");
+        assert!(held_err.contains("invalid-frame"), "got: {held_err}");
+        assert!(!o.admitted_turn_ids.contains("t_held_by_y"));
 
         // Clear on leaving Open (Terminated).
-        *o.pending_starts.entry("thr_c".to_string()).or_insert(0) += 1;
-        o.pending_starts_total += 1;
-        o.observe_turn_notification(
-            "turn/started",
-            &json!({"turn":{"id":"t_c","threadId":"thr_c","status":"inProgress","items":[],"error":null,"startedAt":1,"completedAt":null}}),
-        );
-        assert!(!o.buffered_turn_events.is_empty());
+        assert!(!o.pre_id_buffers.is_empty());
         assert!(o.enter_terminated("eof"));
-        assert!(o.buffered_turn_events.is_empty());
+        assert!(o.pre_id_buffers.is_empty());
 
-        // 2. Live socket: timeout clears buffered_turn_events; duplicate admitted turn.id is
-        //    refused as F2 (`invalid-frame`), not delivered as success.
+        // 2. Live socket:
+        //    - Case 0: timeout clears pre_id_buffers (and late turn/started inserts nothing: 6e);
+        //      duplicate admitted turn.id is refused as F2 (`invalid-frame`).
+        //    - Case 1: already-completed turn.id reused on same connection is F2.
+        //    - Case 2 (T-L9b): two notifications with DIFFERENT turn.ids while a single turn/start
+        //      is pending -> F2 (`invalid-frame`), 1 terminal, and pending turn/start fails (L6).
         let tmp = std::env::temp_dir().join(format!("madc-m2-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
         let listener = UnixListener::bind(&tmp).unwrap();
         let (peer_done_tx, peer_done_rx) = mpsc::sync_channel::<()>(1);
         let peer = thread::spawn(move || {
-            for case in 0..2 {
+            for case in 0..3 {
                 let (s, _) = listener.accept().unwrap();
                 let mut w = s.try_clone().unwrap();
                 let mut r = BufReader::new(s);
                 let mut buf = Vec::new();
-                // initialize
                 let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
                 let v: Value = serde_json::from_str(&req).unwrap();
                 writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
@@ -7250,6 +8140,8 @@ mod tests {
                     // Req 2: admit turn_dup
                     let BoundedLine::Line(req2) = read_bounded_line(&mut r, &mut buf) else { panic!() };
                     let v2: Value = serde_json::from_str(&req2).unwrap();
+                    // Also send a late turn/started for timed-out thr_to (6e): must insert nothing!
+                    writeln!(w, "{}", json!({"method":"turn/started","params":{"turn":{"id":"turn_to_late","threadId":"thr_to","status":"inProgress","items":[],"error":null,"startedAt":2,"completedAt":null}}})).unwrap();
                     writeln!(w, "{}", json!({"id":v2["id"],"result":{"turn":{"id":"turn_dup","threadId":"thr_1","status":"inProgress","items":[],"error":null,"startedAt":10,"completedAt":null}}})).unwrap();
                     w.flush().unwrap();
 
@@ -7258,7 +8150,7 @@ mod tests {
                     let v3: Value = serde_json::from_str(&req3).unwrap();
                     writeln!(w, "{}", json!({"id":v3["id"],"result":{"turn":{"id":"turn_dup","threadId":"thr_2","status":"inProgress","items":[],"error":null,"startedAt":11,"completedAt":null}}})).unwrap();
                     w.flush().unwrap();
-                } else {
+                } else if case == 1 {
                     // Case 1: admit turn_done, complete it, then return turn_done AGAIN -> F2!
                     let BoundedLine::Line(req1) = read_bounded_line(&mut r, &mut buf) else { panic!() };
                     let v1: Value = serde_json::from_str(&req1).unwrap();
@@ -7269,6 +8161,13 @@ mod tests {
                     let BoundedLine::Line(req2) = read_bounded_line(&mut r, &mut buf) else { panic!() };
                     let v2: Value = serde_json::from_str(&req2).unwrap();
                     writeln!(w, "{}", json!({"id":v2["id"],"result":{"turn":{"id":"turn_done","threadId":"thr_1","status":"inProgress","items":[],"error":null,"startedAt":13,"completedAt":null}}})).unwrap();
+                    w.flush().unwrap();
+                } else {
+                    // Case 2 (T-L9b): while one turn/start is pending on thr_ov, send two
+                    // notifications with DIFFERENT turn ids -> F2 invalid-frame!
+                    let BoundedLine::Line(_) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                    writeln!(w, "{}", json!({"method":"turn/started","params":{"turn":{"id":"turn_ov_1","threadId":"thr_ov","status":"inProgress","items":[],"error":null,"startedAt":1,"completedAt":null}}})).unwrap();
+                    writeln!(w, "{}", json!({"method":"turn/started","params":{"turn":{"id":"turn_ov_2","threadId":"thr_ov","status":"inProgress","items":[],"error":null,"startedAt":2,"completedAt":null}}})).unwrap();
                     w.flush().unwrap();
                 }
                 let _ = peer_done_rx.recv_timeout(Duration::from_secs(5));
@@ -7281,7 +8180,7 @@ mod tests {
             Arc::clone(&sink1) as Arc<dyn EventSink>,
         )
         .unwrap();
-        // Timeout must clear buffered_turn_events.
+        // Timeout must clear pre_id_buffers.
         let to_err = c1
             .request_with_deadline(
                 "turn/start",
@@ -7291,18 +8190,22 @@ mod tests {
             .unwrap_err();
         assert!(to_err.contains("timed out"));
         assert!(
-            c1.inner.owner.lock().unwrap().buffered_turn_events.is_empty(),
-            "M-2: buffered_turn_events must be cleared on turn/start timeout"
+            c1.inner.owner.lock().unwrap().pre_id_buffers.is_empty(),
+            "T-L9: pre_id_buffers must be cleared on turn/start timeout"
         );
 
-        // First admission of turn_dup succeeds.
+        // First admission of turn_dup succeeds (and late turn/started for thr_to inserted nothing).
         assert!(c1
             .request(
                 "turn/start",
                 json!({"threadId":"thr_1","input":[{"type":"text","text":"1"}]})
             )
             .is_ok());
-        assert_eq!(c1.inner.owner.lock().unwrap().guard_count(), 1);
+        {
+            let o = c1.inner.owner.lock().unwrap();
+            assert_eq!(o.guard_count(), 1);
+            assert!(o.pre_id_buffers.is_empty(), "6e: late turn/started for timed-out start must insert nothing");
+        }
 
         // Second admission of turn_dup fails as F2 invalid-frame (NOT Ok!).
         let dup_err = c1
@@ -7310,7 +8213,7 @@ mod tests {
                 "turn/start",
                 json!({"threadId":"thr_2","input":[{"type":"text","text":"2"}]})
             )
-            .expect_err("M-2: duplicate admitted turn.id must be refused as F2 invalid-frame");
+            .expect_err("T-L9: duplicate admitted turn.id must be refused as F2 invalid-frame");
         assert!(
             dup_err.contains("invalid-frame"),
             "expected invalid-frame, got: {dup_err}"
@@ -7330,7 +8233,7 @@ mod tests {
             sink1.engine_events.lock().unwrap().iter().any(|(_, v)| {
                 v["method"] == "madc/transport-closed" && v["params"]["reason"] == "invalid-frame"
             }),
-            "M-2: duplicate turn.id must emit madc/transport-closed(invalid-frame)"
+            "T-L9: duplicate turn.id must emit madc/transport-closed(invalid-frame)"
         );
         assert_eq!(c1.inner.owner.lock().unwrap().guard_count(), 0);
         c1.disconnect();
@@ -7359,9 +8262,49 @@ mod tests {
                 "turn/start",
                 json!({"threadId":"thr_1","input":[{"type":"text","text":"b"}]})
             )
-            .expect_err("M-2: previously admitted turn.id reused on same connection must be F2");
+            .expect_err("T-L9: previously admitted turn.id reused on same connection must be F2");
         assert!(dup_after_done.contains("invalid-frame"), "got: {dup_after_done}");
         c2.disconnect();
+        let _ = peer_done_tx.send(());
+
+        // Case 2 (T-L9b): live pre-id buffer overflow with second distinct turn.id -> F2, 1 terminal,
+        // pending turn/start fails with L6 connection loss.
+        let sink3 = Arc::new(TestSink::default());
+        let c3 = SocketClient::connect_existing_with_sink(
+            tmp.to_str().unwrap(),
+            Arc::clone(&sink3) as Arc<dyn EventSink>,
+        )
+        .unwrap();
+        let ov_rpc_err = c3
+            .request(
+                "turn/start",
+                json!({"threadId":"thr_ov","input":[{"type":"text","text":"ov"}]}),
+            )
+            .expect_err("T-L9b: pre-id buffer overflow must fail pending turn/start");
+        assert_eq!(ov_rpc_err, "engine socket closed before response");
+        let wait_ov = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_ov
+            && !sink3
+                .engine_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, v)| v["method"] == "madc/transport-closed")
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let terms3: Vec<_> = sink3
+            .engine_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, v)| v["method"] == "madc/transport-closed")
+            .cloned()
+            .collect();
+        assert_eq!(terms3.len(), 1, "T-L9b: exactly one terminal");
+        assert_eq!(terms3[0].1["params"]["reason"], "invalid-frame");
+        assert!(c3.inner.owner.lock().unwrap().pre_id_buffers.is_empty());
+        c3.disconnect();
         let _ = peer_done_tx.send(());
 
         peer.join().unwrap();
@@ -7412,6 +8355,7 @@ mod tests {
         let r11_stdin = c_r11.stdin.take();
         let r11_shared = SharedChild::new(c_r11);
         let r11_stop = Arc::new(Mutex::new(StopState {
+            cancel_write: None,
             cancel_stream: None,
             spawned: Some(SpawnedServe {
                 child: r11_shared.clone(),
@@ -7420,6 +8364,7 @@ mod tests {
                 stderr_done: None,
                 stderr_thread: None,
                 initialized: true,
+                skip_drop_stop: false,
             }),
             in_flight: None,
             reader_done: Arc::new(AtomicBool::new(true)),
@@ -7454,6 +8399,7 @@ mod tests {
             let stdin = c.stdin.take();
             let shared = SharedChild::new(c);
             let stop_arc = Arc::new(Mutex::new(StopState {
+                cancel_write: None,
                 cancel_stream: None,
                 spawned: Some(SpawnedServe {
                     child: shared.clone(),
@@ -7462,6 +8408,7 @@ mod tests {
                     stderr_done: None,
                     stderr_thread: None,
                     initialized: true,
+                    skip_drop_stop: false,
                 }),
                 in_flight: None,
                 reader_done: Arc::new(AtomicBool::new(true)),
@@ -7521,6 +8468,7 @@ mod tests {
                     stderr_done: None,
                     stderr_thread: None,
                     initialized: true,
+                    skip_drop_stop: false,
                 }),
                 None,
             )
@@ -7585,6 +8533,7 @@ mod tests {
                     stderr_done: None,
                     stderr_thread: None,
                     initialized: true,
+                    skip_drop_stop: false,
                 }),
                 None,
             )
@@ -7604,15 +8553,20 @@ mod tests {
             else {
                 panic!();
             };
-            // confirm_quit-only: NO handle_run_event_exit call!
+            // confirm_quit-only (Erratum 2 §3.2): hands off and returns promptly, NO handle_run_event_exit!
             assert!(ctrl.confirm_quit_at(epoch, request_id, &*sink, t0).accepted);
+            let handoff_elapsed = t0.elapsed();
             assert!(
-                t0.elapsed() <= EXIT_BOUND + Duration::from_millis(500),
-                "M-3: confirm_quit-only must finish within EXIT_BOUND"
+                handoff_elapsed < Duration::from_millis(500),
+                "Erratum 2 §3.2: confirm_quit must hand off and return promptly, got {handoff_elapsed:?}"
             );
+            let wait_by = t0 + EXIT_BOUND;
+            while Instant::now() < wait_by && !shared.is_reaped() {
+                thread::sleep(Duration::from_millis(25));
+            }
             assert!(
                 shared.is_reaped(),
-                "M-3: confirm_quit-only (no later Exit) must stop/kill child within EXIT_BOUND"
+                "M-3 / Erratum 2 §3.3: confirm_quit-only (no later Exit) must stop/kill child within EXIT_BOUND"
             );
             assert_eq!(shared.kill_count(), 1);
             let _ = tx.send(());
@@ -7759,5 +8713,1792 @@ mod tests {
         client.disconnect();
         peer.join().unwrap();
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disconnect_waits_for_stop_within_disconnect_stop_bound_g_n7() {
+        // G-N7 (AM2 §6 item 4): disconnect_engine / R4 cleanup MUST wait for the stop within
+        // DISCONNECT_STOP_BOUND (7 s) before returning (kills no-wait mutation at close_and_stop).
+        let tmp = std::env::temp_dir().join(format!("madc-gn7-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let listener = UnixListener::bind(&tmp).unwrap();
+        let (peer_done_tx, peer_done_rx) = mpsc::sync_channel::<()>(1);
+        let peer = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut w = s.try_clone().unwrap();
+            let mut r = BufReader::new(s);
+            let mut buf = Vec::new();
+            let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else {
+                panic!();
+            };
+            let v: Value = serde_json::from_str(&req).unwrap();
+            writeln!(
+                w,
+                "{}",
+                json!({
+                    "id": v["id"],
+                    "result": {
+                        "protocolVersion": "madc-m1/1",
+                        "serverInfo": { "name": "madc-engine", "version": "0.0.0" }
+                    }
+                })
+            )
+            .unwrap();
+            w.flush().unwrap();
+            let _ = peer_done_rx.recv_timeout(Duration::from_secs(10));
+        });
+
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("cat >/dev/null; exit 0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let child_stdin = child.stdin.take();
+        let shared = SharedChild::new(child);
+        let spawned = SpawnedServe {
+            child: shared.clone(),
+            stdin: child_stdin,
+            stderr_buf: Arc::new(Mutex::new(String::new())),
+            stderr_done: None,
+            stderr_thread: None,
+            initialized: true,
+            skip_drop_stop: false,
+        };
+        let hooks = Arc::new(TestStopHooks {
+            delay_l7: Some(Duration::from_millis(550)),
+            ..Default::default()
+        });
+        let sink = Arc::new(TestSink::default());
+        let client = SocketClient::connect_existing_with_sink_and_hooks(
+            tmp.to_str().unwrap(),
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            Some(spawned),
+            Some(hooks),
+        )
+        .unwrap();
+        let ctrl = DesktopController::new();
+        ctrl.set_client_for_test(client.clone());
+
+        let t0 = Instant::now();
+        ctrl.disconnect_engine_blocking()
+            .expect("disconnect_engine_blocking must succeed");
+        let elapsed = t0.elapsed();
+
+        assert!(
+            shared.is_reaped(),
+            "G-N7: close_and_stop / disconnect_engine must NOT return before child is stopped and reaped"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(500)
+                && elapsed <= DISCONNECT_STOP_BOUND + Duration::from_millis(500),
+            "G-N7: disconnect must wait for stop within DISCONNECT_STOP_BOUND, got {elapsed:?}"
+        );
+        unsafe {
+            assert_ne!(
+                libc::kill(child_pid as libc::pid_t, 0),
+                0,
+                "G-N7: child must be dead upon return from disconnect_engine"
+            );
+        }
+
+        let _ = peer_done_tx.send(());
+        peer.join().unwrap();
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_writer_computes_write_timeout_after_acquiring_write_half_n1() {
+        // N-1 (Argus A17): a writer queued on `write_half` must compute its socket write timeout
+        // AFTER acquiring `write_half`, so wait time + write time never exceeds the request deadline.
+        let tmp = std::env::temp_dir().join(format!("madc-n1-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let listener = UnixListener::bind(&tmp).unwrap();
+        let (peer_done_tx, peer_done_rx) = mpsc::sync_channel::<()>(1);
+        let peer = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut w = s.try_clone().unwrap();
+            let mut r = BufReader::new(s);
+            let mut buf = Vec::new();
+            let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else {
+                panic!();
+            };
+            let v: Value = serde_json::from_str(&req).unwrap();
+            writeln!(
+                w,
+                "{}",
+                json!({
+                    "id": v["id"],
+                    "result": {
+                        "protocolVersion": "madc-m1/1",
+                        "serverInfo": { "name": "madc-engine", "version": "0.0.0" }
+                    }
+                })
+            )
+            .unwrap();
+            w.flush().unwrap();
+            // Never read another byte so the Unix send buffer fills and subsequent writes block.
+            let _ = peer_done_rx.recv_timeout(Duration::from_secs(10));
+            drop((r, w));
+        });
+
+        let sink = Arc::new(TestSink::default());
+        let client = SocketClient::connect_existing_with_sink(
+            tmp.to_str().unwrap(),
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+        )
+        .unwrap();
+
+        // Pre-fill the kernel socket send buffer so the queued writer's `write_all` blocks until SO_SNDTIMEO.
+        let big = "y".repeat(60 * 1024);
+        let _ = client.request_with_deadline(
+            "turn/start",
+            json!({ "threadId": "thr_n1_fill", "input": [{ "type": "text", "text": big }] }),
+            Instant::now() + Duration::from_millis(80),
+        );
+
+        // Hold `write_half` for 600 ms (synchronized via channel) while a queued writer with a
+        // 900 ms total deadline enters `request_with_deadline`.
+        // Production computes write_rem AFTER lock (900 - 600 = 300 ms -> total ~900 ms).
+        // Pre-lock computation sets SO_SNDTIMEO = 900 ms AFTER 600 ms wait -> total ~1500 ms!
+        let (locked_tx, locked_rx) = mpsc::sync_channel::<()>(1);
+        let c_hold = client.clone();
+        let holder = thread::spawn(move || {
+            let _wg = c_hold.inner.write_half.lock().unwrap();
+            let _ = locked_tx.send(());
+            thread::sleep(Duration::from_millis(600));
+        });
+        locked_rx.recv().unwrap();
+
+        let t0 = Instant::now();
+        let err = client
+            .request_with_deadline(
+                "turn/start",
+                json!({ "threadId": "thr_n1_q", "input": [{ "type": "text", "text": big }] }),
+                t0 + Duration::from_millis(900),
+            )
+            .expect_err("queued writer on full socket buffer must fail within deadline");
+        let elapsed = t0.elapsed();
+        holder.join().unwrap();
+
+        assert!(
+            err.contains("socket write failed") || err.contains("timed out"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(750) && elapsed < Duration::from_millis(1250),
+            "N-1 (A17): queued writer exceeded its 900 ms deadline (write_rem must be computed AFTER acquiring write_half), got {elapsed:?}"
+        );
+
+        let _ = peer_done_tx.send(());
+        client.disconnect();
+        peer.join().unwrap();
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn erratum1_cancel_pipe_entry_race_100x_t_l7e_1() {
+        // Erratum 1 §4 (T-L7e-1): 100 iterations in one test, fresh socket pair each time,
+        // silent peer held open, barrier release at `on_before_poll` (ZERO sleep sync).
+        // Both cancel-pipe write and shutdown(Shutdown::Both) are real.
+        let pid = std::process::id();
+        for iter in 0..100u32 {
+            let tmp = std::env::temp_dir().join(format!("madc-tl7e1-{pid}-{iter}.sock"));
+            let _ = std::fs::remove_file(&tmp);
+            let listener = UnixListener::bind(&tmp).unwrap();
+            let (peer_done_tx, peer_done_rx) = mpsc::sync_channel::<()>(1);
+            let peer = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut buf = Vec::new();
+                let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else {
+                    panic!();
+                };
+                let v: Value = serde_json::from_str(&req).unwrap();
+                writeln!(
+                    w,
+                    "{}",
+                    json!({
+                        "id": v["id"],
+                        "result": {
+                            "protocolVersion": "madc-m1/1",
+                            "serverInfo": { "name": "madc-engine", "version": "0.0.0" }
+                        }
+                    })
+                )
+                .unwrap();
+                w.flush().unwrap();
+                // Silent peer stays open until the iteration finishes.
+                let _ = peer_done_rx.recv_timeout(Duration::from_secs(5));
+                drop((r, w));
+            });
+
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let b_reader = Arc::clone(&barrier);
+            let tripped = Arc::new(AtomicBool::new(false));
+            let tripped_r = Arc::clone(&tripped);
+            let hooks = Arc::new(TestStopHooks {
+                on_before_poll: Some(Arc::new(move || {
+                    if !tripped_r.swap(true, Ordering::AcqRel) {
+                        b_reader.wait();
+                    }
+                })),
+                ..Default::default()
+            });
+
+            let sink = Arc::new(TestSink::default());
+            let client = SocketClient::connect_existing_with_sink_and_hooks(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+                None,
+                Some(hooks),
+            )
+            .expect("connect");
+
+            // Release the reader at the exact entry of poll() and immediately issue cancel.
+            barrier.wait();
+            client.close_and_stop("disconnect", Instant::now() + DISCONNECT_STOP_BOUND);
+
+            let dl = Instant::now() + Duration::from_secs(2);
+            while !client.reader_done() && Instant::now() < dl {
+                thread::yield_now();
+            }
+            assert!(
+                client.reader_done(),
+                "T-L7e-1 iter {iter}: reader must wake within 2 s under entry race"
+            );
+            // Reader must emit nothing; only close_to_closed's single `disconnect` terminal exists.
+            let evs = sink.engine_events.lock().unwrap();
+            assert_eq!(
+                evs.len(),
+                1,
+                "T-L7e-1 iter {iter}: expected exactly 1 disconnect terminal (0 reader emits), got {:?}",
+                *evs
+            );
+            assert_eq!(evs[0].1["method"], "madc/transport-closed");
+            assert_eq!(evs[0].1["params"]["reason"], "disconnect");
+            drop(evs);
+
+            let _ = peer_done_tx.send(());
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn erratum1_pipe_alone_shutdown_alone_and_epipe_t_l7e_2_3() {
+        let pid = std::process::id();
+
+        // 1. (T-L7e-2) Pipe alone wakes a parked reader (`shutdown` stubbed out, pipe write real).
+        //    Kills mutations: (i) remove cancel-pipe write; (iii) replace poll with bare read().
+        {
+            let tmp = std::env::temp_dir().join(format!("madc-tl7e2-{pid}.sock"));
+            let _ = std::fs::remove_file(&tmp);
+            let listener = UnixListener::bind(&tmp).unwrap();
+            let (peer_done_tx, peer_done_rx) = mpsc::sync_channel::<()>(1);
+            let peer = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut buf = Vec::new();
+                let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                let v: Value = serde_json::from_str(&req).unwrap();
+                writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                w.flush().unwrap();
+                let _ = peer_done_rx.recv_timeout(Duration::from_secs(5));
+                drop((r, w));
+            });
+
+            let (poll_tx, poll_rx) = mpsc::sync_channel::<()>(1);
+            let sent = Arc::new(AtomicBool::new(false));
+            let sent_c = Arc::clone(&sent);
+            let pipe_ran = Arc::new(AtomicBool::new(false));
+            let pipe_ran_c = Arc::clone(&pipe_ran);
+            let hooks = Arc::new(TestStopHooks {
+                stub_shutdown: true,
+                on_before_poll: Some(Arc::new(move || {
+                    if !sent_c.swap(true, Ordering::AcqRel) {
+                        let _ = poll_tx.send(());
+                    }
+                })),
+                on_cancel_pipe_write: Some(Arc::new(move |r| {
+                    if r.is_ok() {
+                        pipe_ran_c.store(true, Ordering::Release);
+                    }
+                })),
+                ..Default::default()
+            });
+
+            let sink = Arc::new(TestSink::default());
+            let client = SocketClient::connect_existing_with_sink_and_hooks(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+                None,
+                Some(hooks),
+            )
+            .unwrap();
+            poll_rx.recv_timeout(Duration::from_secs(2)).expect("reader reached poll");
+            client.close_and_stop("disconnect", Instant::now() + DISCONNECT_STOP_BOUND);
+
+            let dl = Instant::now() + Duration::from_secs(2);
+            while !client.reader_done() && Instant::now() < dl {
+                thread::yield_now();
+            }
+            assert!(pipe_ran.load(Ordering::Acquire), "T-L7e-2: cancel-pipe write must run");
+            assert!(
+                client.reader_done(),
+                "T-L7e-2: cancel pipe alone must wake parked reader when shutdown is stubbed"
+            );
+
+            let _ = peer_done_tx.send(());
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+        }
+
+        // 2. (T-L7e-3) `shutdown` alone wakes a parked reader AND silent peer's read returns EOF.
+        //    Kills mutation: (ii) remove shutdown(Shutdown::Both).
+        {
+            let tmp = std::env::temp_dir().join(format!("madc-tl7e3-{pid}.sock"));
+            let _ = std::fs::remove_file(&tmp);
+            let listener = UnixListener::bind(&tmp).unwrap();
+            let (peer_eof_tx, peer_eof_rx) = mpsc::sync_channel::<std::io::Result<usize>>(1);
+            let peer = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut buf = Vec::new();
+                let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                let v: Value = serde_json::from_str(&req).unwrap();
+                writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                w.flush().unwrap();
+                // Silent peer blocks reading on its socket; must see EOF when client calls shutdown.
+                let mut raw = r.into_inner();
+                let mut probe = [0u8; 16];
+                let res = raw.read(&mut probe);
+                let _ = peer_eof_tx.send(res);
+                drop((raw, w));
+            });
+
+            let (poll_tx, poll_rx) = mpsc::sync_channel::<()>(1);
+            let sent = Arc::new(AtomicBool::new(false));
+            let sent_c = Arc::clone(&sent);
+            let shut_ran = Arc::new(AtomicBool::new(false));
+            let shut_ran_c = Arc::clone(&shut_ran);
+            let hooks = Arc::new(TestStopHooks {
+                stub_cancel_pipe_write: true,
+                on_before_poll: Some(Arc::new(move || {
+                    if !sent_c.swap(true, Ordering::AcqRel) {
+                        let _ = poll_tx.send(());
+                    }
+                })),
+                on_shutdown: Some(Arc::new(move |r| {
+                    if r.is_ok() {
+                        shut_ran_c.store(true, Ordering::Release);
+                    }
+                })),
+                ..Default::default()
+            });
+
+            let sink = Arc::new(TestSink::default());
+            let client = SocketClient::connect_existing_with_sink_and_hooks(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+                None,
+                Some(Arc::clone(&hooks)),
+            )
+            .unwrap();
+            poll_rx.recv_timeout(Duration::from_secs(2)).expect("reader reached poll");
+            client.close_and_stop("disconnect", Instant::now() + DISCONNECT_STOP_BOUND);
+
+            let dl = Instant::now() + Duration::from_secs(2);
+            while !client.reader_done() && Instant::now() < dl {
+                thread::yield_now();
+            }
+            assert!(shut_ran.load(Ordering::Acquire), "T-L7e-3: shutdown(Both) must run");
+            assert!(
+                client.reader_done(),
+                "T-L7e-3: shutdown alone must wake parked reader"
+            );
+            let peer_read = peer_eof_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("T-L7e-3: silent peer read must observe EOF within 2 s");
+            assert_eq!(
+                peer_read.expect("peer read ok"),
+                0,
+                "T-L7e-3: silent peer must observe EOF (0 bytes) so engine sees connection go"
+            );
+
+            drop(hooks);
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+        }
+
+        // 3. EPIPE path (Erratum 1 §3.4 & §4 line 81): read end already closed -> raw write sees
+        //    EPIPE, write_cancel_pipe ignores EPIPE and returns Ok(()) without SIGPIPE process death.
+        {
+            let (read_fd, write_fd) = create_cancel_pipe().expect("create cancel pipe");
+            drop(read_fd);
+            let byte: [u8; 1] = [1];
+            let raw_rc = unsafe {
+                libc::write(write_fd.as_raw_fd(), byte.as_ptr() as *const libc::c_void, 1)
+            };
+            assert_eq!(raw_rc, -1, "raw write to closed-read pipe must fail");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPIPE),
+                "expected EPIPE when read end is closed"
+            );
+            assert!(
+                write_cancel_pipe(write_fd.as_raw_fd()).is_ok(),
+                "write_cancel_pipe must ignore EPIPE and return Ok(()) without terminating process"
+            );
+        }
+
+        // 4. Pre-Open cancel-pipe creation failure (Erratum 1 §3.2): fails with Err, emits nothing.
+        {
+            let tmp = std::env::temp_dir().join(format!("madc-tl7e-pipefail-{pid}.sock"));
+            let _ = std::fs::remove_file(&tmp);
+            let listener = UnixListener::bind(&tmp).unwrap();
+            let peer = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut buf = Vec::new();
+                let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                let v: Value = serde_json::from_str(&req).unwrap();
+                writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                w.flush().unwrap();
+            });
+            let sink = Arc::new(TestSink::default());
+            let hooks = Arc::new(TestStopHooks {
+                fail_cancel_pipe_create: true,
+                ..Default::default()
+            });
+            let err = match SocketClient::connect_existing_with_sink_and_hooks(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+                None,
+                Some(hooks),
+            ) {
+                Ok(_) => panic!("pipe creation failure must fail connect pre-Open"),
+                Err(e) => e,
+            };
+            assert!(err.contains("cancel pipe"), "unexpected error: {err}");
+            assert!(sink.engine_events.lock().unwrap().is_empty());
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn erratum1_cancel_no_owner_poll_rules_and_hup_lifetime_t_l7e_4_5_6_7() {
+        let pid = std::process::id();
+
+        // 1. (T-L7e-4) Cancel NEVER takes the owner and NEVER emits.
+        //    Hold `owner` lock across cancel -> reader MUST still exit within 2 s and emit 0 events.
+        {
+            let tmp = std::env::temp_dir().join(format!("madc-tl7e4-{pid}.sock"));
+            let _ = std::fs::remove_file(&tmp);
+            let listener = UnixListener::bind(&tmp).unwrap();
+            let (peer_done_tx, peer_done_rx) = mpsc::sync_channel::<()>(1);
+            let peer = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut buf = Vec::new();
+                let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                let v: Value = serde_json::from_str(&req).unwrap();
+                writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                w.flush().unwrap();
+                let _ = peer_done_rx.recv_timeout(Duration::from_secs(5));
+                drop((r, w));
+            });
+
+            let (poll_tx, poll_rx) = mpsc::sync_channel::<()>(1);
+            let sent = Arc::new(AtomicBool::new(false));
+            let sent_c = Arc::clone(&sent);
+            let hooks = Arc::new(TestStopHooks {
+                on_before_poll: Some(Arc::new(move || {
+                    if !sent_c.swap(true, Ordering::AcqRel) {
+                        let _ = poll_tx.send(());
+                    }
+                })),
+                ..Default::default()
+            });
+
+            let sink = Arc::new(TestSink::default());
+            let client = SocketClient::connect_existing_with_sink_and_hooks(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+                None,
+                Some(hooks),
+            )
+            .unwrap();
+            poll_rx.recv_timeout(Duration::from_secs(2)).expect("reader reached poll");
+
+            // Hold owner lock while stop_child writes cancel pipe + shutdown!
+            let held_owner = client.inner.owner.lock().unwrap();
+            stop_child(&client.inner.stop_state, Instant::now() + DISCONNECT_STOP_BOUND);
+            let dl = Instant::now() + Duration::from_secs(2);
+            while !client.reader_done() && Instant::now() < dl {
+                thread::yield_now();
+            }
+            assert!(
+                client.reader_done(),
+                "T-L7e-4: cancelled reader must exit WITHOUT acquiring owner lock"
+            );
+            assert!(
+                matches!(held_owner.phase, LifecyclePhase::Open),
+                "T-L7e-4: cancel must not alter owner phase"
+            );
+            assert!(
+                sink.engine_events.lock().unwrap().is_empty(),
+                "T-L7e-4: cancelled reader must emit NOTHING"
+            );
+            drop(held_owner);
+
+            // Now cleanly close client -> exactly 1 terminal from close_to_closed.
+            client.close_and_stop("disconnect", Instant::now() + DISCONNECT_STOP_BOUND);
+            let evs = sink.engine_events.lock().unwrap();
+            assert_eq!(evs.len(), 1);
+            assert_eq!(evs[0].1["params"]["reason"], "disconnect");
+            drop(evs);
+
+            let _ = peer_done_tx.send(());
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+        }
+
+        // 2. (T-L7e-5) Poll rules with injected poll_seam:
+        //    - Every call asserts timeout == -1.
+        //    - EINTR x2 retried cleanly (not error, not terminal), then normal frame + socket POLLHUP -> eof.
+        //    - Cancel POLLIN together with ready socket POLLIN -> cancel wins (no owner, no emit).
+        //    - Cancel POLLHUP / POLLERR / POLLNVAL while Open -> read-error via owner.
+        //    - Cancel POLLHUP after Closed -> no-op (0 extra terminals).
+        {
+            // 2a. timeout == -1, EINTR x2, normal frame, socket POLLHUP -> eof.
+            let tmp = std::env::temp_dir().join(format!("madc-tl7e5a-{pid}.sock"));
+            let _ = std::fs::remove_file(&tmp);
+            let listener = UnixListener::bind(&tmp).unwrap();
+            let peer = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut buf = Vec::new();
+                let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                let v: Value = serde_json::from_str(&req).unwrap();
+                writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                w.flush().unwrap();
+                let BoundedLine::Line(req2) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                let v2: Value = serde_json::from_str(&req2).unwrap();
+                writeln!(w, "{}", json!({"id":v2["id"],"result":{"room":{"home":"/tmp","threads":[],"counts":{"threads":0,"pass":0,"warn":0,"fail":0,"openDecisions":0}}}})).unwrap();
+                w.flush().unwrap();
+                // Close peer cleanly -> socket POLLHUP -> blocking read() returns 0 -> eof.
+                drop((r, w));
+            });
+
+            let eintr_left = Arc::new(AtomicU64::new(2));
+            let eintr_c = Arc::clone(&eintr_left);
+            let bad_timeout = Arc::new(AtomicBool::new(false));
+            let bad_to_c = Arc::clone(&bad_timeout);
+            let poll_calls = Arc::new(AtomicU64::new(0));
+            let poll_calls_c = Arc::clone(&poll_calls);
+            let seam: PollFn = Arc::new(move |pfds, timeout| {
+                poll_calls_c.fetch_add(1, Ordering::AcqRel);
+                if timeout != -1 {
+                    bad_to_c.store(true, Ordering::Release);
+                }
+                if eintr_c.load(Ordering::Acquire) > 0 {
+                    eintr_c.fetch_sub(1, Ordering::AcqRel);
+                    return Err(std::io::Error::from_raw_os_error(libc::EINTR));
+                }
+                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
+                if rc < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(rc)
+                }
+            });
+
+            let sink = Arc::new(TestSink::default());
+            let client = SocketClient::connect_existing_with_sink_and_hooks(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+                None,
+                Some(Arc::new(TestStopHooks {
+                    poll_seam: Some(seam),
+                    ..Default::default()
+                })),
+            )
+            .unwrap();
+            let res = client
+                .request("room/inspect", json!({}))
+                .expect("T-L7e-5: EINTR x2 must retry cleanly without breaking RPC");
+            assert_eq!(res["room"]["counts"]["threads"], 0);
+            let dl = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < dl
+                && !sink
+                    .engine_events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, v)| v["method"] == "madc/transport-closed")
+            {
+                thread::yield_now();
+            }
+            assert!(!bad_timeout.load(Ordering::Acquire), "T-L7e-5: poll timeout MUST be -1 on every call");
+            assert!(poll_calls.load(Ordering::Acquire) >= 3);
+            let terms: Vec<_> = sink
+                .engine_events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, v)| v["method"] == "madc/transport-closed")
+                .cloned()
+                .collect();
+            assert_eq!(terms.len(), 1);
+            assert_eq!(terms[0].1["params"]["reason"], "eof");
+            client.disconnect();
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+
+            // 2b. Cancel POLLIN together with ready socket POLLIN -> cancel wins (no owner, no emit).
+            let tmp2 = std::env::temp_dir().join(format!("madc-tl7e5b-{pid}.sock"));
+            let _ = std::fs::remove_file(&tmp2);
+            let listener2 = UnixListener::bind(&tmp2).unwrap();
+            let (p2_tx, p2_rx) = mpsc::sync_channel::<()>(1);
+            let peer2 = thread::spawn(move || {
+                let (s, _) = listener2.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut buf = Vec::new();
+                let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                let v: Value = serde_json::from_str(&req).unwrap();
+                writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                w.flush().unwrap();
+                let _ = p2_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            let (go_tx, go_rx) = mpsc::sync_channel::<()>(1);
+            let go_rx = Arc::new(Mutex::new(go_rx));
+            let seam_both: PollFn = Arc::new(move |pfds, timeout| {
+                assert_eq!(timeout, -1, "T-L7e-5: timeout must be -1");
+                let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+                pfds[0].revents = libc::POLLIN;
+                pfds[1].revents = libc::POLLIN;
+                Ok(2)
+            });
+            let sink2 = Arc::new(TestSink::default());
+            let cli2 = SocketClient::connect_existing_with_sink_and_hooks(
+                tmp2.to_str().unwrap(),
+                Arc::clone(&sink2) as Arc<dyn EventSink>,
+                None,
+                Some(Arc::new(TestStopHooks {
+                    poll_seam: Some(seam_both),
+                    ..Default::default()
+                })),
+            )
+            .unwrap();
+            // Hold owner while releasing simultaneous socket POLLIN + cancel POLLIN.
+            let held = cli2.inner.owner.lock().unwrap();
+            let _ = go_tx.send(());
+            let dl = Instant::now() + Duration::from_secs(2);
+            while !cli2.reader_done() && Instant::now() < dl {
+                thread::yield_now();
+            }
+            assert!(cli2.reader_done(), "T-L7e-5: cancel POLLIN wins over ready socket POLLIN without locking owner");
+            assert!(sink2.engine_events.lock().unwrap().is_empty());
+            drop(held);
+            cli2.disconnect();
+            let _ = p2_tx.send(());
+            peer2.join().unwrap();
+            let _ = std::fs::remove_file(&tmp2);
+
+            // 2c. Cancel POLLHUP / POLLERR / POLLNVAL while Open -> read-error via owner.
+            for (idx, flag) in [libc::POLLHUP, libc::POLLERR, libc::POLLNVAL].into_iter().enumerate() {
+                let tmp3 = std::env::temp_dir().join(format!("madc-tl7e5c-{pid}-{idx}.sock"));
+                let _ = std::fs::remove_file(&tmp3);
+                let listener3 = UnixListener::bind(&tmp3).unwrap();
+                let (p3_tx, p3_rx) = mpsc::sync_channel::<()>(1);
+                let peer3 = thread::spawn(move || {
+                    let (s, _) = listener3.accept().unwrap();
+                    let mut w = s.try_clone().unwrap();
+                    let mut r = BufReader::new(s);
+                    let mut buf = Vec::new();
+                    let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                    let v: Value = serde_json::from_str(&req).unwrap();
+                    writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                    w.flush().unwrap();
+                    let _ = p3_rx.recv_timeout(Duration::from_secs(5));
+                });
+                let seam_err: PollFn = Arc::new(move |pfds, timeout| {
+                    assert_eq!(timeout, -1);
+                    pfds[1].revents = flag;
+                    Ok(1)
+                });
+                let sink3 = Arc::new(TestSink::default());
+                let cli3 = SocketClient::connect_existing_with_sink_and_hooks(
+                    tmp3.to_str().unwrap(),
+                    Arc::clone(&sink3) as Arc<dyn EventSink>,
+                    None,
+                    Some(Arc::new(TestStopHooks {
+                        poll_seam: Some(seam_err),
+                        ..Default::default()
+                    })),
+                )
+                .unwrap();
+                let dl = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < dl
+                    && !sink3
+                        .engine_events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(_, v)| v["method"] == "madc/transport-closed")
+                {
+                    thread::yield_now();
+                }
+                let terms: Vec<_> = sink3
+                    .engine_events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, v)| v["method"] == "madc/transport-closed")
+                    .cloned()
+                    .collect();
+                assert_eq!(terms.len(), 1, "T-L7e-5 flag={flag}: must emit exactly 1 read-error terminal");
+                assert_eq!(terms[0].1["params"]["reason"], "read-error");
+                cli3.disconnect();
+                let _ = p3_tx.send(());
+                peer3.join().unwrap();
+                let _ = std::fs::remove_file(&tmp3);
+            }
+
+            // Static L8 check: PollCancelReader never sets SO_RCVTIMEO or O_NONBLOCK on socket.
+            let src = include_str!("launcher.rs");
+            let pcr_start = src.find("struct PollCancelReader").unwrap();
+            let pcr_end = src[pcr_start..].find("struct StopInFlight").unwrap() + pcr_start;
+            let pcr_src = &src[pcr_start..pcr_end];
+            assert!(!pcr_src.contains("set_read_timeout"), "L8: PollCancelReader must never call set_read_timeout");
+            assert!(!pcr_src.contains("set_nonblocking"), "Erratum 1 §3.3 item 5: reader socket must stay blocking");
+        }
+
+        // 3. (T-L7e-6) Write-end lifetime: closing cancel write end while Open produces a defined
+        //    `read-error` terminal inside owner (a silent reader_done fails the test).
+        {
+            let tmp = std::env::temp_dir().join(format!("madc-tl7e6-{pid}.sock"));
+            let _ = std::fs::remove_file(&tmp);
+            let listener = UnixListener::bind(&tmp).unwrap();
+            let (p_tx, p_rx) = mpsc::sync_channel::<()>(1);
+            let peer = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut buf = Vec::new();
+                let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                let v: Value = serde_json::from_str(&req).unwrap();
+                writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                w.flush().unwrap();
+                let _ = p_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            let (poll_tx, poll_rx) = mpsc::sync_channel::<()>(1);
+            let sent = Arc::new(AtomicBool::new(false));
+            let sent_c = Arc::clone(&sent);
+            let hooks = Arc::new(TestStopHooks {
+                on_before_poll: Some(Arc::new(move || {
+                    if !sent_c.swap(true, Ordering::AcqRel) {
+                        let _ = poll_tx.send(());
+                    }
+                })),
+                ..Default::default()
+            });
+
+            let sink = Arc::new(TestSink::default());
+            let client = SocketClient::connect_existing_with_sink_and_hooks(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+                None,
+                Some(hooks),
+            )
+            .unwrap();
+            poll_rx.recv_timeout(Duration::from_secs(2)).expect("reader reached poll");
+
+            // Close cancel write end prematurely while Open (no pipe write, no shutdown).
+            client.close_cancel_write_for_test();
+
+            let dl = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < dl
+                && (!client.reader_done()
+                    || !sink
+                        .engine_events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(_, v)| v["method"] == "madc/transport-closed"))
+            {
+                thread::yield_now();
+            }
+            assert!(client.reader_done(), "T-L7e-6: reader must exit on cancel-fd POLLHUP");
+            let terms: Vec<_> = sink
+                .engine_events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, v)| v["method"] == "madc/transport-closed")
+                .cloned()
+                .collect();
+            assert_eq!(
+                terms.len(),
+                1,
+                "T-L7e-6: closing write end while Open MUST produce a read-error terminal (not silent exit)"
+            );
+            assert_eq!(terms[0].1["params"]["reason"], "read-error");
+
+            client.disconnect();
+            let _ = p_tx.send(());
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+        }
+
+        // 4. (T-L7e-7) Cancel-fd POLLHUP racing entry to Closed:
+        //    (a) Deterministic post-Closed HUP is a no-op (exactly 1 terminal, stays Closed).
+        //    (b) 30-rep barrier race between closing write end and entering Closed -> ALWAYS 1 terminal.
+        {
+            // (a) Post-Closed HUP is a no-op.
+            let tmp = std::env::temp_dir().join(format!("madc-tl7e7-post-{pid}.sock"));
+            let _ = std::fs::remove_file(&tmp);
+            let listener = UnixListener::bind(&tmp).unwrap();
+            let (p_tx, p_rx) = mpsc::sync_channel::<()>(1);
+            let peer = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut buf = Vec::new();
+                let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                let v: Value = serde_json::from_str(&req).unwrap();
+                writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                w.flush().unwrap();
+                let _ = p_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            let (poll_tx, poll_rx) = mpsc::sync_channel::<()>(1);
+            let sent = Arc::new(AtomicBool::new(false));
+            let sent_c = Arc::clone(&sent);
+            let hooks = Arc::new(TestStopHooks {
+                stub_cancel_pipe_write: true,
+                stub_shutdown: true,
+                on_before_poll: Some(Arc::new(move || {
+                    if !sent_c.swap(true, Ordering::AcqRel) {
+                        let _ = poll_tx.send(());
+                    }
+                })),
+                ..Default::default()
+            });
+            let sink = Arc::new(TestSink::default());
+            let client = SocketClient::connect_existing_with_sink_and_hooks(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+                None,
+                Some(Arc::clone(&hooks)),
+            )
+            .unwrap();
+            poll_rx.recv_timeout(Duration::from_secs(2)).expect("reader reached poll");
+
+            // Transition to Closed WITHOUT waking the reader (both pipe write & shutdown stubbed).
+            client.close_and_stop("disconnect", Instant::now() + DISCONNECT_STOP_BOUND);
+            assert!(matches!(client.inner.owner.lock().unwrap().phase, LifecyclePhase::Closed));
+            // Now close the cancel write end -> delivers pure POLLHUP after Closed!
+            client.close_cancel_write_for_test();
+
+            let dl = Instant::now() + Duration::from_secs(2);
+            while !client.reader_done() && Instant::now() < dl {
+                thread::yield_now();
+            }
+            assert!(client.reader_done(), "T-L7e-7: reader must exit on post-Closed POLLHUP");
+            assert!(matches!(client.inner.owner.lock().unwrap().phase, LifecyclePhase::Closed));
+            let terms: Vec<_> = sink
+                .engine_events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, v)| v["method"] == "madc/transport-closed")
+                .cloned()
+                .collect();
+            assert_eq!(terms.len(), 1, "T-L7e-7: post-Closed HUP must emit NO second terminal");
+            assert_eq!(terms[0].1["params"]["reason"], "disconnect");
+
+            let _ = p_tx.send(());
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+
+            // (b) 30-rep barrier race between cancel-fd POLLHUP and entry to Closed.
+            for rep in 0..30u32 {
+                let tmp_r = std::env::temp_dir().join(format!("madc-tl7e7-race-{pid}-{rep}.sock"));
+                let _ = std::fs::remove_file(&tmp_r);
+                let l_r = UnixListener::bind(&tmp_r).unwrap();
+                let (ptx, prx) = mpsc::sync_channel::<()>(1);
+                let peer_r = thread::spawn(move || {
+                    let (s, _) = l_r.accept().unwrap();
+                    let mut w = s.try_clone().unwrap();
+                    let mut r = BufReader::new(s);
+                    let mut buf = Vec::new();
+                    let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                    let v: Value = serde_json::from_str(&req).unwrap();
+                    writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                    w.flush().unwrap();
+                    let _ = prx.recv_timeout(Duration::from_secs(5));
+                });
+
+                let (poll_tx, poll_rx) = mpsc::sync_channel::<()>(1);
+                let sent = Arc::new(AtomicBool::new(false));
+                let sent_c = Arc::clone(&sent);
+                let hooks_r = Arc::new(TestStopHooks {
+                    stub_cancel_pipe_write: true,
+                    stub_shutdown: true,
+                    on_before_poll: Some(Arc::new(move || {
+                        if !sent_c.swap(true, Ordering::AcqRel) {
+                            let _ = poll_tx.send(());
+                        }
+                    })),
+                    ..Default::default()
+                });
+                let sink_r = Arc::new(TestSink::default());
+                let cli_r = SocketClient::connect_existing_with_sink_and_hooks(
+                    tmp_r.to_str().unwrap(),
+                    Arc::clone(&sink_r) as Arc<dyn EventSink>,
+                    None,
+                    Some(Arc::clone(&hooks_r)),
+                )
+                .unwrap();
+                poll_rx.recv_timeout(Duration::from_secs(2)).expect("reader reached poll");
+
+                let bar = Arc::new(std::sync::Barrier::new(2));
+                let bar_c = Arc::clone(&bar);
+                let cli_c = cli_r.clone();
+                let t_hup = thread::spawn(move || {
+                    bar_c.wait();
+                    cli_c.close_cancel_write_for_test();
+                });
+                bar.wait();
+                cli_r.close_and_stop("disconnect", Instant::now() + DISCONNECT_STOP_BOUND);
+                t_hup.join().unwrap();
+
+                let dl = Instant::now() + Duration::from_secs(2);
+                while (!cli_r.reader_done()
+                    || !matches!(cli_r.inner.owner.lock().unwrap().phase, LifecyclePhase::Closed))
+                    && Instant::now() < dl
+                {
+                    thread::yield_now();
+                }
+                assert!(cli_r.reader_done(), "T-L7e-7 rep {rep}: reader must exit");
+                assert!(matches!(cli_r.inner.owner.lock().unwrap().phase, LifecyclePhase::Closed));
+                let terms: Vec<_> = sink_r
+                    .engine_events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, v)| v["method"] == "madc/transport-closed")
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    terms.len(),
+                    1,
+                    "T-L7e-7 rep {rep}: racing HUP vs Closed must produce EXACTLY 1 terminal, got {:?}",
+                    terms
+                );
+                let r_str = terms[0].1["params"]["reason"].as_str().unwrap();
+                assert!(r_str == "read-error" || r_str == "disconnect", "unexpected reason {r_str}");
+
+                let _ = ptx.send(());
+                peer_r.join().unwrap();
+                let _ = std::fs::remove_file(&tmp_r);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn erratum2_stop_thread_deadline_midpoll_stall_and_poison_t_l7_t_l13d() {
+        let pid = std::process::id();
+
+        // 1. (T-L7) Mid-poll stall AFTER SharedChild lock release (Erratum 2 §9 / r28 L6, zero sleep sync):
+        //    disconnect_engine waits until DISCONNECT_STOP_BOUND (fake clock), issues kill() once
+        //    through SharedChild (lock is free!), and returns promptly once kill() is issued.
+        {
+            let tmp = std::env::temp_dir().join(format!("madc-tl7-midpoll-{pid}.sock"));
+            let _ = std::fs::remove_file(&tmp);
+            let listener = UnixListener::bind(&tmp).unwrap();
+            let (p_tx, p_rx) = mpsc::sync_channel::<()>(1);
+            let peer = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut buf = Vec::new();
+                let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                let v: Value = serde_json::from_str(&req).unwrap();
+                writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                w.flush().unwrap();
+                let _ = p_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            let mut child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg("cat >/dev/null; exec sleep 40")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let stdin = child.stdin.take();
+            let shared = SharedChild::new(child);
+
+            let t0 = Instant::now();
+            let fake_now = Arc::new(Mutex::new(t0));
+            let now_fn: Arc<dyn Fn() -> Instant + Send + Sync> = {
+                let c = Arc::clone(&fake_now);
+                Arc::new(move || *c.lock().unwrap())
+            };
+            let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let stalled_once = Arc::new(AtomicBool::new(false));
+            let hooks = Arc::new(TestStopHooks {
+                now_fn: Some(Arc::clone(&now_fn)),
+                on_poll_iter: Some(Arc::new(move || {
+                    if !stalled_once.swap(true, Ordering::AcqRel) {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    }
+                })),
+                ..Default::default()
+            });
+
+            let sink = Arc::new(TestSink::default());
+            let cli = SocketClient::connect_existing_with_sink_and_hooks(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+                Some(SpawnedServe {
+                    child: shared.clone(),
+                    stdin,
+                    stderr_buf: Arc::new(Mutex::new(String::new())),
+                    stderr_done: None,
+                    stderr_thread: None,
+                    initialized: true,
+                    skip_drop_stop: false,
+                }),
+                Some(hooks),
+            )
+            .unwrap();
+            let ctrl = Arc::new(DesktopController::new());
+            ctrl.set_clock_for_test(Arc::clone(&now_fn));
+            ctrl.set_client_for_test(cli);
+
+            let ctrl_bg = Arc::clone(&ctrl);
+            let disc_jh = thread::spawn(move || ctrl_bg.disconnect_engine_blocking());
+
+            // Wait until stop worker is parked inside poll loop AFTER releasing SharedChild lock.
+            entered_rx.recv_timeout(Duration::from_secs(2)).expect("worker entered poll loop");
+            assert!(
+                shared.0.try_lock().is_ok(),
+                "r28 L6: SharedChild lock MUST NOT be held while stalled in poll loop"
+            );
+            assert_eq!(shared.kill_count(), 0, "must not kill before DISCONNECT_STOP_BOUND");
+
+            // Advance fake clock past DISCONNECT_STOP_BOUND -> disconnect returns with kill issued!
+            *fake_now.lock().unwrap() = t0 + DISCONNECT_STOP_BOUND + Duration::from_millis(50);
+            disc_jh.join().unwrap().expect("disconnect ok");
+            assert_eq!(shared.kill_count(), 1, "T-L7: expiry must issue kill() strictly once");
+            assert!(shared.is_reaped(), "T-L7: killed child must be reaped");
+
+            // Release worker -> worker exits cleanly without issuing a second kill!
+            let _ = release_tx.send(());
+            assert_eq!(shared.kill_count(), 1, "T-L7: worker must not issue a second kill after reap");
+            let _ = p_tx.send(());
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+        }
+
+        // 2. Poisoned SharedChild mutex recovery (Erratum 2 §3.3 & §3.4): both normal stop and
+        //    Tier 3 inline last resort recover via `into_inner` and still issue kill() once.
+        for tier3 in [false, true] {
+            let mut c = Command::new("/bin/sh")
+                .arg("-c")
+                .arg("cat >/dev/null; exec sleep 40")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let stdin = c.stdin.take();
+            let sc = SharedChild::new(c);
+            let sc_p = sc.clone();
+            let _ = thread::spawn(move || {
+                let _g = sc_p.0.lock().unwrap();
+                panic!("intentional poison for Erratum 2 §3.3 test");
+            })
+            .join();
+            assert!(sc.0.is_poisoned(), "SharedChild mutex must be poisoned before stop");
+
+            let fail_spawner: StopWorkerSpawner = Arc::new(|_| {
+                Err(std::io::Error::new(ErrorKind::WouldBlock, "poison test spawn fail"))
+            });
+            let stop_arc = Arc::new(Mutex::new(StopState {
+                cancel_write: None,
+                cancel_stream: None,
+                spawned: Some(SpawnedServe {
+                    child: sc.clone(),
+                    stdin,
+                    stderr_buf: Arc::new(Mutex::new(String::new())),
+                    stderr_done: None,
+                    stderr_thread: None,
+                    initialized: true,
+                    skip_drop_stop: false,
+                }),
+                in_flight: None,
+                reader_done: Arc::new(AtomicBool::new(true)),
+                hooks: if tier3 {
+                    Some(Arc::new(TestStopHooks {
+                        spawner: Some(fail_spawner),
+                        ..Default::default()
+                    }))
+                } else {
+                    None
+                },
+            }));
+            stop_child(&stop_arc, Instant::now() + Duration::from_millis(80));
+            assert_eq!(
+                sc.kill_count(),
+                1,
+                "Erratum 2 §3.3 (tier3={tier3}): poisoned SharedChild lock must be recovered and kill() issued"
+            );
+            assert!(
+                sc.reap_bounded(Duration::from_secs(2)).is_some(),
+                "poisoned SharedChild child must terminate"
+            );
+        }
+
+        // 3. (T-L13d) Stop thread owns the deadline for allow-only AND confirm_quit-only (NO later Exit,
+        //    NO waiting caller): stalled mid-poll (after lock release), fake clock advances past EXIT_BOUND ->
+        //    the stop thread ITSELF issues kill() and reaps the child.
+        for starter in ["allow_only", "confirm_quit_only"] {
+            let tmp = std::env::temp_dir().join(format!("madc-tl13d-{starter}-{pid}.sock"));
+            let _ = std::fs::remove_file(&tmp);
+            let listener = UnixListener::bind(&tmp).unwrap();
+            let (p_tx, p_rx) = mpsc::sync_channel::<()>(1);
+            let peer = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut buf = Vec::new();
+                let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                let v: Value = serde_json::from_str(&req).unwrap();
+                writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                w.flush().unwrap();
+                let _ = p_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            let mut child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg("cat >/dev/null; exec sleep 40")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let stdin = child.stdin.take();
+            let shared = SharedChild::new(child);
+
+            let t0 = Instant::now();
+            let fake_now = Arc::new(Mutex::new(t0));
+            let now_fn: Arc<dyn Fn() -> Instant + Send + Sync> = {
+                let c = Arc::clone(&fake_now);
+                Arc::new(move || *c.lock().unwrap())
+            };
+            let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let stalled_once = Arc::new(AtomicBool::new(false));
+            let l7_tid: Arc<Mutex<Option<thread::ThreadId>>> = Arc::new(Mutex::new(None));
+            let l7_tid_c = Arc::clone(&l7_tid);
+            let hooks = Arc::new(TestStopHooks {
+                now_fn: Some(Arc::clone(&now_fn)),
+                on_l7_thread: Some(Arc::new(move |tid| {
+                    *l7_tid_c.lock().unwrap() = Some(tid);
+                })),
+                on_poll_iter: Some(Arc::new(move || {
+                    if !stalled_once.swap(true, Ordering::AcqRel) {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    }
+                })),
+                ..Default::default()
+            });
+
+            let sink = Arc::new(TestSink::default());
+            let cli = SocketClient::connect_existing_with_sink_and_hooks(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+                Some(SpawnedServe {
+                    child: shared.clone(),
+                    stdin,
+                    stderr_buf: Arc::new(Mutex::new(String::new())),
+                    stderr_done: None,
+                    stderr_thread: None,
+                    initialized: true,
+                    skip_drop_stop: false,
+                }),
+                Some(hooks),
+            )
+            .unwrap();
+            let ctrl = DesktopController::new();
+            ctrl.set_clock_for_test(Arc::clone(&now_fn));
+            ctrl.set_client_for_test(cli.clone());
+
+            let caller_tid = thread::current().id();
+            let wall0 = Instant::now();
+            if starter == "allow_only" {
+                assert_eq!(ctrl.handle_close_or_exit_at(&*sink, t0), CloseDecision::AllowExit);
+            } else {
+                cli.inner
+                    .owner
+                    .lock()
+                    .unwrap()
+                    .in_flight_turn_ids
+                    .insert("t_13d".into(), "thr_13d".into());
+                let CloseDecision::PreventQuitRequested { epoch, request_id } =
+                    ctrl.handle_close_or_exit_at(&*sink, t0)
+                else {
+                    panic!("expected PreventQuitRequested");
+                };
+                assert!(ctrl.confirm_quit_at(epoch, request_id, &*sink, t0).accepted);
+            }
+            assert!(
+                wall0.elapsed() < Duration::from_millis(350),
+                "T-L13d ({starter}): non-waiting starter must return promptly"
+            );
+
+            // NO handle_run_event_exit call! Wait until stop thread enters poll loop (lock free).
+            entered_rx.recv_timeout(Duration::from_secs(2)).expect("stop thread entered poll loop");
+            assert_ne!(*l7_tid.lock().unwrap(), Some(caller_tid));
+            assert!(shared.0.try_lock().is_ok(), "T-L13d: lock must be released during poll stall");
+            assert_eq!(shared.kill_count(), 0);
+
+            // Advance fake clock past EXIT_BOUND and release stall -> stop thread ITSELF kills & reaps!
+            *fake_now.lock().unwrap() = t0 + EXIT_BOUND + Duration::from_secs(1);
+            let _ = release_tx.send(());
+
+            let dl = Instant::now() + Duration::from_secs(2);
+            while !shared.is_reaped() && Instant::now() < dl {
+                thread::yield_now();
+            }
+            assert!(
+                shared.is_reaped(),
+                "T-L13d ({starter}): stop thread must reap child at deadline with NO waiting caller"
+            );
+            assert_eq!(
+                shared.kill_count(),
+                1,
+                "T-L13d ({starter}): stop thread itself must issue kill() at EXIT_BOUND"
+            );
+
+            let _ = p_tx.send(());
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn erratum2_two_clocks_dialog_wedge_late_exit_cap_t_l13s_t_l7f_t_l13f() {
+        let pid = std::process::id();
+
+        // 1. (T-L13s) Dialog-opening CloseRequested does NOT start EXIT_BOUND; advancing fake clock
+        //    past 9 s before confirm_quit still gives full grace (NO immediate kill at confirm_quit).
+        //    Guard-0 CloseRequested DOES start EXIT_BOUND at its own ask.
+        {
+            let tmp = std::env::temp_dir().join(format!("madc-tl13s-{pid}.sock"));
+            let _ = std::fs::remove_file(&tmp);
+            let listener = UnixListener::bind(&tmp).unwrap();
+            let (p_tx, p_rx) = mpsc::sync_channel::<()>(1);
+            let peer = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut buf = Vec::new();
+                let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                let v: Value = serde_json::from_str(&req).unwrap();
+                writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                w.flush().unwrap();
+                let _ = p_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            let mut child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg("cat >/dev/null; exec sleep 40")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let stdin = child.stdin.take();
+            let shared = SharedChild::new(child);
+
+            let t0 = Instant::now();
+            let fake_now = Arc::new(Mutex::new(t0));
+            let now_fn: Arc<dyn Fn() -> Instant + Send + Sync> = {
+                let c = Arc::clone(&fake_now);
+                Arc::new(move || *c.lock().unwrap())
+            };
+            let grace_polls = Arc::new(AtomicU64::new(0));
+            let grace_polls_c = Arc::clone(&grace_polls);
+            let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let paused_once = Arc::new(AtomicBool::new(false));
+            let hooks = Arc::new(TestStopHooks {
+                now_fn: Some(Arc::clone(&now_fn)),
+                on_grace_poll_or_sleep: Some(Arc::new(move || {
+                    grace_polls_c.fetch_add(1, Ordering::AcqRel);
+                })),
+                on_poll_iter: Some(Arc::new(move || {
+                    if !paused_once.swap(true, Ordering::AcqRel) {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    }
+                })),
+                ..Default::default()
+            });
+
+            let sink = Arc::new(TestSink::default());
+            let cli = SocketClient::connect_existing_with_sink_and_hooks(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+                Some(SpawnedServe {
+                    child: shared.clone(),
+                    stdin,
+                    stderr_buf: Arc::new(Mutex::new(String::new())),
+                    stderr_done: None,
+                    stderr_thread: None,
+                    initialized: true,
+                    skip_drop_stop: false,
+                }),
+                Some(hooks),
+            )
+            .unwrap();
+            cli.inner
+                .owner
+                .lock()
+                .unwrap()
+                .in_flight_turn_ids
+                .insert("t_13s".into(), "thr_13s".into());
+
+            let ctrl = DesktopController::new();
+            ctrl.set_clock_for_test(Arc::clone(&now_fn));
+            ctrl.set_client_for_test(cli);
+            struct UnblockOnDrop {
+                clock: Arc<Mutex<Instant>>,
+                end: Instant,
+                rel: mpsc::SyncSender<()>,
+            }
+            impl Drop for UnblockOnDrop {
+                fn drop(&mut self) {
+                    *self.clock.lock().unwrap_or_else(|p| p.into_inner()) = self.end;
+                    let _ = self.rel.send(());
+                }
+            }
+            let _unwind_guard = UnblockOnDrop {
+                clock: Arc::clone(&fake_now),
+                end: t0 + Duration::from_secs(60),
+                rel: release_tx.clone(),
+            };
+
+            // Dialog-opening CloseRequested at t0: MUST NOT set first_starter_at.
+            let CloseDecision::PreventQuitRequested { epoch, request_id } =
+                ctrl.handle_close_or_exit_at(&*sink, t0)
+            else {
+                panic!("expected PreventQuitRequested");
+            };
+            assert!(
+                ctrl.peek_first_starter().is_none(),
+                "T-L13s: dialog-opening CloseRequested must NOT start EXIT_BOUND"
+            );
+            assert!(ctrl.quit_dialog_shown_at(epoch, request_id, t0 + Duration::from_secs(1)).accepted);
+
+            // Fake clock advances past 9 s (t0 + 12 s), then confirm_quit is accepted.
+            let t_confirm = t0 + Duration::from_secs(12);
+            *fake_now.lock().unwrap() = t_confirm;
+            assert!(ctrl.confirm_quit_at(epoch, request_id, &*sink, t_confirm).accepted);
+            assert_eq!(
+                ctrl.peek_first_starter(),
+                Some(t_confirm),
+                "T-L13s: EXIT_BOUND must start at accepted confirm_quit, NOT dialog-opening CloseRequested"
+            );
+
+            // Stop thread MUST enter grace poll (NOT immediate kill at confirm_quit!).
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("T-L13s: stop must get full grace from confirm_quit, not immediate kill");
+            assert!(grace_polls.load(Ordering::Acquire) >= 1);
+            assert_eq!(shared.kill_count(), 0, "T-L13s: must not kill immediately at confirm_quit");
+
+            // Now advance fake clock to t_confirm + EXIT_BOUND -> stop thread kills & reaps.
+            *fake_now.lock().unwrap() = t_confirm + EXIT_BOUND;
+            let _ = release_tx.send(());
+            let dl = Instant::now() + Duration::from_secs(2);
+            while !shared.is_reaped() && Instant::now() < dl {
+                thread::yield_now();
+            }
+            assert!(shared.is_reaped());
+            assert_eq!(shared.kill_count(), 1);
+
+            let _ = p_tx.send(());
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+
+            // Guard-0 CloseRequested starts EXIT_BOUND at its own first ask.
+            let ctrl0 = DesktopController::new();
+            assert_eq!(ctrl0.handle_close_or_exit_at(&*sink, t0), CloseDecision::AllowExit);
+            assert_eq!(
+                ctrl0.peek_first_starter(),
+                Some(t0),
+                "T-L13s: guard-0 CloseRequested must start EXIT_BOUND at its own ask"
+            );
+        }
+
+        // 2. (T-L13 CloseRequested wedge + T-L13f CloseRequested wedge double spawn failure)
+        //    Hold owner lock > EXIT_LOCK_WAIT on CloseRequested -> wedge fallback returns promptly,
+        //    hands off stop without owner (and with double spawn fail, runs non-blocking inline last
+        //    resort with 0 grace polls + marks stop done so subsequent Exit is a no-op/join).
+        for double_spawn_fail in [false, true] {
+            let tmp = std::env::temp_dir().join(format!(
+                "madc-tl13-closewedge-{}-{pid}.sock",
+                if double_spawn_fail { "t3" } else { "t1" }
+            ));
+            let _ = std::fs::remove_file(&tmp);
+            let listener = UnixListener::bind(&tmp).unwrap();
+            let (p_tx, p_rx) = mpsc::sync_channel::<()>(1);
+            let peer = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut buf = Vec::new();
+                let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                let v: Value = serde_json::from_str(&req).unwrap();
+                writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                w.flush().unwrap();
+                let _ = p_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            let mut child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg("cat >/dev/null; exec sleep 40")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let stdin = child.stdin.take();
+            let shared = SharedChild::new(child);
+
+            let t0 = Instant::now();
+            let fake_now = Arc::new(Mutex::new(t0));
+            let now_fn: Arc<dyn Fn() -> Instant + Send + Sync> = {
+                let c = Arc::clone(&fake_now);
+                Arc::new(move || *c.lock().unwrap())
+            };
+            let pipe_ran = Arc::new(AtomicBool::new(false));
+            let shut_ran = Arc::new(AtomicBool::new(false));
+            let lr_ran = Arc::new(AtomicBool::new(false));
+            let grace_polls = Arc::new(AtomicU64::new(0));
+            let pipe_c = Arc::clone(&pipe_ran);
+            let shut_c = Arc::clone(&shut_ran);
+            let lr_c = Arc::clone(&lr_ran);
+            let grace_c = Arc::clone(&grace_polls);
+            let fail_spawner: StopWorkerSpawner = Arc::new(|_| {
+                Err(std::io::Error::new(ErrorKind::WouldBlock, "double fail"))
+            });
+            let hooks = Arc::new(TestStopHooks {
+                now_fn: Some(Arc::clone(&now_fn)),
+                spawner: if double_spawn_fail { Some(fail_spawner) } else { None },
+                on_inline_last_resort: Some(Arc::new(move |_| {
+                    lr_c.store(true, Ordering::Release);
+                })),
+                on_cancel_pipe_write: Some(Arc::new(move |r| {
+                    if r.is_ok() {
+                        pipe_c.store(true, Ordering::Release);
+                    }
+                })),
+                on_shutdown: Some(Arc::new(move |r| {
+                    if r.is_ok() {
+                        shut_c.store(true, Ordering::Release);
+                    }
+                })),
+                on_grace_poll_or_sleep: Some(Arc::new(move || {
+                    grace_c.fetch_add(1, Ordering::AcqRel);
+                })),
+                ..Default::default()
+            });
+
+            let sink = Arc::new(TestSink::default());
+            let cli = SocketClient::connect_existing_with_sink_and_hooks(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+                Some(SpawnedServe {
+                    child: shared.clone(),
+                    stdin,
+                    stderr_buf: Arc::new(Mutex::new(String::new())),
+                    stderr_done: None,
+                    stderr_thread: None,
+                    initialized: true,
+                    skip_drop_stop: false,
+                }),
+                Some(hooks),
+            )
+            .unwrap();
+            let ctrl = Arc::new(DesktopController::new());
+            ctrl.set_clock_for_test(Arc::clone(&now_fn));
+            ctrl.set_client_for_test(cli.clone());
+
+            // Hold owner lock so CloseRequested hits EXIT_LOCK_WAIT wedge fallback.
+            let held_owner = cli.inner.owner.lock().unwrap();
+            let ctrl_c = Arc::clone(&ctrl);
+            let sink_c = Arc::clone(&sink);
+            let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+            let close_jh = thread::spawn(move || {
+                let _ = started_tx.send(());
+                ctrl_c.handle_close_or_exit_at(&*sink_c, t0)
+            });
+            started_rx.recv().unwrap();
+            // Advance fake clock past EXIT_LOCK_WAIT (2 s) -> CloseRequested takes wedge fallback!
+            *fake_now.lock().unwrap() = t0 + EXIT_LOCK_WAIT + Duration::from_millis(50);
+            let dec = close_jh.join().unwrap();
+            assert_eq!(dec, CloseDecision::AllowExit);
+            assert!(ctrl.exit_started.load(Ordering::Acquire));
+
+            if double_spawn_fail {
+                assert!(lr_ran.load(Ordering::Acquire), "T-L13f: CloseRequested wedge must run inline last resort");
+                assert_eq!(grace_polls.load(Ordering::Acquire), 0, "T-L13f: zero grace polls on inline last resort");
+                assert!(pipe_ran.load(Ordering::Acquire));
+                assert!(shut_ran.load(Ordering::Acquire));
+                assert_eq!(shared.kill_count(), 1);
+                // Subsequent RunEvent::Exit joins the already-done stop immediately as a no-op!
+                drop(held_owner);
+                let w0 = Instant::now();
+                ctrl.handle_run_event_exit(&*sink, t0 + EXIT_LOCK_WAIT + Duration::from_millis(100));
+                assert!(w0.elapsed() < Duration::from_millis(250));
+                assert!(shared.reap_bounded(Duration::from_secs(2)).is_some());
+            } else {
+                // Advance fake clock past EXIT_BOUND -> worker kills & reaps!
+                *fake_now.lock().unwrap() = t0 + EXIT_BOUND + Duration::from_millis(50);
+                let dl = Instant::now() + Duration::from_secs(2);
+                while !shared.is_reaped() && Instant::now() < dl {
+                    thread::yield_now();
+                }
+                drop(held_owner);
+                assert!(shared.is_reaped(), "CloseRequested wedge worker must kill & reap within EXIT_BOUND");
+                assert_eq!(shared.kill_count(), 1);
+            }
+
+            let _ = p_tx.send(());
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+        }
+
+        // 3. Late RunEvent::Exit after exit_started caps its per-handler EXIT_LOCK_WAIT at
+        //    first_seen + EXIT_BOUND across BOTH request lock (`client`) and `owner` (r27 L3, r28 L5).
+        for hold_which in ["client", "owner"] {
+            let tmp = std::env::temp_dir().join(format!("madc-late-exit-{hold_which}-{pid}.sock"));
+            let _ = std::fs::remove_file(&tmp);
+            let listener = UnixListener::bind(&tmp).unwrap();
+            let (p_tx, p_rx) = mpsc::sync_channel::<()>(1);
+            let peer = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut buf = Vec::new();
+                let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                let v: Value = serde_json::from_str(&req).unwrap();
+                writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                w.flush().unwrap();
+                let _ = p_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            let t0 = Instant::now();
+            let fake_now = Arc::new(Mutex::new(t0));
+            let now_fn: Arc<dyn Fn() -> Instant + Send + Sync> = {
+                let c = Arc::clone(&fake_now);
+                Arc::new(move || *c.lock().unwrap())
+            };
+            let sink = Arc::new(TestSink::default());
+            let cli = SocketClient::connect_existing_with_sink(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+            )
+            .unwrap();
+            let ctrl = Arc::new(DesktopController::new());
+            ctrl.set_clock_for_test(Arc::clone(&now_fn));
+            ctrl.set_client_for_test(cli.clone());
+
+            // Simulate first starter at t0, with Exit arriving late at t0 + 8.5 s (only 0.5 s left < 2 s!).
+            ctrl.record_or_get_first_starter(t0);
+            ctrl.shutting_down.store(true, Ordering::Release);
+            let t_late = t0 + Duration::from_millis(8500);
+            *fake_now.lock().unwrap() = t_late;
+
+            let _client_hold = if hold_which == "client" {
+                Some(ctrl.client.lock().unwrap())
+            } else {
+                None
+            };
+            let _owner_hold = if hold_which == "owner" {
+                Some(cli.inner.owner.lock().unwrap())
+            } else {
+                None
+            };
+
+            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+            let ctrl_c = Arc::clone(&ctrl);
+            let sink_c = Arc::clone(&sink);
+            let exit_jh = thread::spawn(move || {
+                ctrl_c.handle_run_event_exit(&*sink_c, t_late);
+                let _ = done_tx.send(());
+            });
+
+            // Advance fake clock to EXACTLY t0 + EXIT_BOUND (9.0 s = only 0.5 s after t_late,
+            // strictly less than 2.0 s EXIT_LOCK_WAIT!). Exit MUST expire immediately at 9.0 s!
+            *fake_now.lock().unwrap() = t0 + EXIT_BOUND;
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("r27 L3 / r28 L5: late Exit must cap lock wait at EXIT_BOUND (0.5 s), not full 2 s EXIT_LOCK_WAIT");
+            drop(_owner_hold);
+            drop(_client_hold);
+            exit_jh.join().unwrap();
+
+            let _ = p_tx.send(());
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+        }
+
+        // 4. (T-L7f + T-L13f R4 cleanup) Every fallback path (Tier 2 fallback thread & Tier 3 inline
+        //    last resort) writes the cancel pipe AND runs shutdown AND stops/kills child; injecting a
+        //    failure of (a) does not skip (b)+(c), and injecting a failure of (b) does not skip (a)+(c).
+        for tier3 in [false, true] {
+            for mode in ["both_ok", "fail_a", "fail_b"] {
+                let tmp = std::env::temp_dir().join(format!(
+                    "madc-tl7f-{}-{mode}-{pid}.sock",
+                    if tier3 { "t3" } else { "t2" }
+                ));
+                let _ = std::fs::remove_file(&tmp);
+                let listener = UnixListener::bind(&tmp).unwrap();
+                let (p_tx, p_rx) = mpsc::sync_channel::<()>(1);
+                let peer = thread::spawn(move || {
+                    let (s, _) = listener.accept().unwrap();
+                    let mut w = s.try_clone().unwrap();
+                    let mut r = BufReader::new(s);
+                    let mut buf = Vec::new();
+                    let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                    let v: Value = serde_json::from_str(&req).unwrap();
+                    writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                    w.flush().unwrap();
+                    let _ = p_rx.recv_timeout(Duration::from_secs(5));
+                });
+
+                let mut child = Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg("cat >/dev/null; exec sleep 40")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let stdin = child.stdin.take();
+                let shared = SharedChild::new(child);
+
+                let attempts = Arc::new(AtomicU64::new(0));
+                let attempts_c = Arc::clone(&attempts);
+                let spawner: StopWorkerSpawner = Arc::new(move |f| {
+                    let n = attempts_c.fetch_add(1, Ordering::AcqRel);
+                    if n == 0 || tier3 {
+                        Err(std::io::Error::new(ErrorKind::WouldBlock, "inject spawn err"))
+                    } else {
+                        thread::Builder::new().name("madc-tl7f-fb".to_string()).spawn(f)
+                    }
+                });
+                let pipe_called = Arc::new(AtomicBool::new(false));
+                let shut_called = Arc::new(AtomicBool::new(false));
+                let grace_polls = Arc::new(AtomicU64::new(0));
+                let pipe_c = Arc::clone(&pipe_called);
+                let shut_c = Arc::clone(&shut_called);
+                let grace_c = Arc::clone(&grace_polls);
+                let hooks = Arc::new(TestStopHooks {
+                    spawner: Some(spawner),
+                    inject_cancel_pipe_write_err: if mode == "fail_a" {
+                        Some("injected pipe write err".to_string())
+                    } else {
+                        None
+                    },
+                    inject_shutdown_err: if mode == "fail_b" {
+                        Some("injected shutdown err".to_string())
+                    } else {
+                        None
+                    },
+                    on_cancel_pipe_write: Some(Arc::new(move |_| {
+                        pipe_c.store(true, Ordering::Release);
+                    })),
+                    on_shutdown: Some(Arc::new(move |_| {
+                        shut_c.store(true, Ordering::Release);
+                    })),
+                    on_grace_poll_or_sleep: Some(Arc::new(move || {
+                        grace_c.fetch_add(1, Ordering::AcqRel);
+                    })),
+                    ..Default::default()
+                });
+
+                let sink = Arc::new(TestSink::default());
+                let cli = SocketClient::connect_existing_with_sink_and_hooks(
+                    tmp.to_str().unwrap(),
+                    Arc::clone(&sink) as Arc<dyn EventSink>,
+                    Some(SpawnedServe {
+                        child: shared.clone(),
+                        stdin,
+                        stderr_buf: Arc::new(Mutex::new(String::new())),
+                        stderr_done: None,
+                        stderr_thread: None,
+                        initialized: true,
+                        skip_drop_stop: false,
+                    }),
+                    Some(hooks),
+                )
+                .unwrap();
+
+                // R4 cleanup / disconnect_engine path.
+                cli.close_and_stop("disconnect", Instant::now() + Duration::from_millis(120));
+
+                assert!(pipe_called.load(Ordering::Acquire), "T-L7f (tier3={tier3}, {mode}): step (a) must execute");
+                assert!(shut_called.load(Ordering::Acquire), "T-L7f (tier3={tier3}, {mode}): step (b) must execute");
+                assert_eq!(shared.kill_count(), 1, "T-L7f (tier3={tier3}, {mode}): step (c)/(c') must kill child");
+                if tier3 {
+                    assert_eq!(grace_polls.load(Ordering::Acquire), 0, "T-L13f R4 cleanup: zero grace polls on inline last resort");
+                }
+                assert!(
+                    shared.reap_bounded(Duration::from_secs(2)).is_some(),
+                    "T-L7f (tier3={tier3}, {mode}): child must exit after kill"
+                );
+
+                let _ = p_tx.send(());
+                peer.join().unwrap();
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
     }
 }
