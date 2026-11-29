@@ -2,6 +2,8 @@
 
 *Surface Architect · 2026-10-05 · Venue: `MADVenturesLLC/MADC` · Status: **PROPOSED / pending Founder merge** (Surface draft; retargeted after PR #54 merged). Docs only until Founder merge. Binding only from Founder merge by exact head SHA. Agents do not merge.*
 
+*Amended by `PIN-madc-M0-omarchy-D756-git-snapshot-verdict-words.md` (2026-11-29): D-756 fix pin; settles Iris I-1 (`✗ error`, both optional parts omitted) and adds the violation line for a turn whose end the chain recorded, under §1.3 / §1.4.*
+
 **Read at:** `main` @ **`55ab07eee9b26ce81a79a2c3a8e9e5d99604a1f8`** (PR #54 merge tip; #54 head `5abf6cc`). Every `file:line` below is a docs cite (SPEC, WITNESS, plan pins) and is unchanged between the original draft read `2b44e6b` and `55ab07e` — #54 touched only `packages/cli/`. This pin cites no `packages/cli/src/app/tokyo.ts` lines; code-line cites for #54 live in the Clio ledger rows named in §3.1.
 
 **Short names:**
