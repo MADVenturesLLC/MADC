@@ -14,7 +14,7 @@
 
 *Revision 7 (2026-11-29): folds Argus's pre-check of `17ef8b9` (`/workspace/madc-reviews/precheck-d756-pin-17ef8b9.md`, L1; race model in `/workspace/madc-reviews/d756/race-model/`). Fixes the shape of `#finish`'s close of `#stoppingClient`. States that the quit-during-stop ordering relies on equal hop counts through `close()`, not on the final verify. V6 now uses a verify that resolves at once. Adds M98.*
 
-*Revision 8 (2026-11-29): re-cites the live ledger (LEDGER.md `fe39a2eb…2782`, ledger.json `1d597dc0…9e1c`; every row line +1, C27 and D-758 / D-759 +3). Adds D-765 (builder Gemini-4-Neon, settled, §9 A-6) and D-766 (the `<message>` strip, pending Michael's confirmation, §9 A-9). Nothing else changes.*
+*Revision 8 (2026-11-29): re-cites the live ledger (LEDGER.md `fe39a2eb…2782`, ledger.json `241c2c1f…c70d`; every row line +1, C27 and D-758 / D-759 +3). Adds D-765 (builder Gemini-4-Neon, settled, §9 A-6) and D-766 (the `<message>` strip, pending Michael's confirmation, §9 A-9). Nothing else changes.*
 
 *Revision 9 (2026-11-29): folds Argus's pre-check of `1014c10` (`/workspace/madc-reviews/precheck-d756-pin-1014c10.md`: CLEAR TO PUSH; L1, L2, Info). §8 now names D-766 as open. §9 A-9 lists everything that changes if Michael rejects the strip. The §13.1 source line names D-766.*
 
