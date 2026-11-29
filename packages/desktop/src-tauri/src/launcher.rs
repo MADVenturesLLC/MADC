@@ -3759,6 +3759,9 @@ fn reader_thread_loop(
                             cv.notify_all();
                             break;
                         }
+                        if term.is_none() && !o.fifo.is_empty() {
+                            cv.notify_all();
+                        }
                         term
                     }
                     FrameClass::InvalidFrame(_) => Some("invalid-frame"),
@@ -6892,6 +6895,7 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         let listener = UnixListener::bind(&tmp).unwrap();
         let (hold_req2_tx, hold_req2_rx) = mpsc::sync_channel::<()>(1);
+        let (send_late_tx, send_late_rx) = mpsc::sync_channel::<()>(1);
         let (peer_done_tx, peer_done_rx) = mpsc::sync_channel::<()>(1);
         let peer = thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
@@ -6917,10 +6921,11 @@ mod tests {
             writeln!(w, "{}", json!({"id":v2["id"],"error":{"code":-32004,"message":"turn already active"}})).unwrap();
             w.flush().unwrap();
 
-            // 4. turn/start D that never replies before client timeout -> late reply sent after timeout -> (6e)
+            // 4. turn/start D that never replies before client timeout -> late reply sent only
+            //    after the client signals timeout over channel (L8: zero sleep synchronization).
             let BoundedLine::Line(req3) = read_bounded_line(&mut r, &mut buf) else { panic!() };
             let v3: Value = serde_json::from_str(&req3).unwrap();
-            thread::sleep(Duration::from_millis(220));
+            let _ = send_late_rx.recv_timeout(Duration::from_secs(5));
             let _ = writeln!(w, "{}", json!({"id":v3["id"],"result":{"turn":{"id":"turn_late","threadId":"thr_1","status":"inProgress","items":[],"error":null,"startedAt":20,"completedAt":null}}}));
             let _ = writeln!(w, "{}", json!({"method":"turn/started","params":{"turn":{"id":"turn_late","threadId":"thr_1","status":"inProgress","items":[],"error":null,"startedAt":20,"completedAt":null}}}));
             let _ = w.flush();
@@ -6970,15 +6975,17 @@ mod tests {
         let rpc_jh = thread::spawn(move || {
             client_bg.request("turn/start", json!({"threadId":"thr_1","input":[{"type":"text","text":"c"}]}))
         });
-        while client.inner.owner.lock().unwrap().guard_count() == 0 {
-            thread::sleep(Duration::from_millis(5));
+        let wait_guard = Instant::now() + Duration::from_secs(2);
+        while client.inner.owner.lock().unwrap().guard_count() == 0 && Instant::now() < wait_guard {
+            thread::yield_now();
         }
         assert_eq!(client.inner.owner.lock().unwrap().guard_count(), 1);
         let _ = hold_req2_tx.send(());
         assert!(rpc_jh.join().unwrap().is_err());
         assert_eq!(client.inner.owner.lock().unwrap().guard_count(), 0, "6c: error leaves guard at 0");
 
-        // (6e) timed-out turn/start decrements pendingStarts; late reply + turn/started do not insert
+        // (6e, L8) timed-out turn/start decrements pendingStarts; late reply + turn/started signalled
+        // deterministically via channel (zero sleep sync) and never admitted into guard.
         let to_err = client
             .request_with_deadline(
                 "turn/start",
@@ -6988,8 +6995,25 @@ mod tests {
             .unwrap_err();
         assert!(to_err.contains("timed out"));
         assert_eq!(client.inner.owner.lock().unwrap().guard_count(), 0);
-        thread::sleep(Duration::from_millis(260));
+        let _ = send_late_tx.send(());
+        let late_dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < late_dl
+            && (client.late_reply_count() < 1
+                || !sink.engine_events.lock().unwrap().iter().any(|(_, v)| {
+                    v["method"] == "turn/started" && v["params"]["turn"]["id"] == "turn_late"
+                }))
+        {
+            thread::yield_now();
+        }
+        assert!(client.late_reply_count() >= 1, "6e: late reply must be processed as late_reply");
+        assert!(
+            sink.engine_events.lock().unwrap().iter().any(|(_, v)| {
+                v["method"] == "turn/started" && v["params"]["turn"]["id"] == "turn_late"
+            }),
+            "6e: late turn/started must be processed by reader"
+        );
         assert_eq!(client.inner.owner.lock().unwrap().guard_count(), 0, "6e: late reply/turn/started never admitted");
+        assert!(client.inner.owner.lock().unwrap().pre_id_buffers.is_empty(), "6e: late turn/started inserts no buffer entry");
 
         // Pre-response turn/started + turn/completed buffered for matching single pending start
         {
@@ -7222,8 +7246,27 @@ mod tests {
             let caller_tid = thread::current().id();
             let l7_tid_rec: Arc<Mutex<Option<thread::ThreadId>>> = Arc::new(Mutex::new(None));
             let l7_tid_c = Arc::clone(&l7_tid_rec);
-            let owner_check = Arc::new(Mutex::new(ClientOwner::new(88)));
-            owner_check.lock().unwrap().phase = LifecyclePhase::Open;
+            let owner_op_during_l7 = Arc::new(AtomicBool::new(false));
+            let owner_op_c = Arc::clone(&owner_op_during_l7);
+            let real_owner_holder: Arc<Mutex<Option<Arc<Mutex<ClientOwner>>>>> =
+                Arc::new(Mutex::new(None));
+            let real_owner_c = Arc::clone(&real_owner_holder);
+
+            let tmp_s = std::env::temp_dir().join(format!("madc-tl13-stall-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&tmp_s);
+            let l_s = UnixListener::bind(&tmp_s).unwrap();
+            let (ps_tx, ps_rx) = mpsc::sync_channel::<()>(1);
+            let p_s = thread::spawn(move || {
+                let (s, _) = l_s.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut buf = Vec::new();
+                let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                let v: Value = serde_json::from_str(&req).unwrap();
+                writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                w.flush().unwrap();
+                let _ = ps_rx.recv_timeout(Duration::from_secs(15));
+            });
 
             let mut c_stall = Command::new("/bin/sh")
                 .arg("-c")
@@ -7236,10 +7279,19 @@ mod tests {
             let stall_pid = c_stall.id();
             let stall_stdin = c_stall.stdin.take();
             let stall_shared = SharedChild::new(c_stall);
-            let stop_stall = Arc::new(Mutex::new(StopState {
-                cancel_write: None,
-                cancel_stream: None,
-                spawned: Some(SpawnedServe {
+            let (l7_entered_tx, l7_entered_rx) = mpsc::sync_channel::<()>(1);
+            let hooks_s = Arc::new(TestStopHooks {
+                delay_l7: Some(Duration::from_secs(12)), // exceeds EXIT_BOUND
+                on_l7_thread: Some(Arc::new(move |tid| {
+                    *l7_tid_c.lock().unwrap() = Some(tid);
+                    let _ = l7_entered_tx.send(());
+                })),
+                ..Default::default()
+            });
+            let cli_s = SocketClient::connect_existing_with_sink_and_hooks(
+                tmp_s.to_str().unwrap(),
+                Arc::clone(&sink_s) as Arc<dyn EventSink>,
+                Some(SpawnedServe {
                     child: stall_shared.clone(),
                     stdin: stall_stdin,
                     stderr_buf: Arc::new(Mutex::new(String::new())),
@@ -7248,23 +7300,36 @@ mod tests {
                     initialized: true,
                     skip_drop_stop: false,
                 }),
-                in_flight: None,
-                reader_done: Arc::new(AtomicBool::new(true)),
-                hooks: Some(Arc::new(TestStopHooks {
-                    delay_l7: Some(Duration::from_secs(12)), // exceeds EXIT_BOUND
-                    on_l7_thread: Some(Arc::new(move |tid| {
-                        *l7_tid_c.lock().unwrap() = Some(tid);
-                    })),
-                    ..Default::default()
-                })),
-            }));
+                Some(hooks_s),
+            )
+            .unwrap();
+            *real_owner_holder.lock().unwrap() = Some(Arc::clone(&cli_s.inner.owner));
             let ctrl_s = DesktopController::new();
-            *ctrl_s.stop_fallback.lock().unwrap() = Some(Arc::clone(&stop_stall));
+            ctrl_s.set_client_for_test(cli_s);
+
+            // L6: lock the REAL client's owner concurrently DURING the stalled L7 work and
+            // execute a real owner operation (guard_count + phase check) while L7 is stalled.
+            let owner_probe_jh = thread::spawn(move || {
+                l7_entered_rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("L6: L7 thread must start");
+                let owner_arc = real_owner_c.lock().unwrap().clone().expect("real client owner");
+                let dl = Instant::now() + Duration::from_secs(1);
+                if let Some(o) = lock_with_deadline(&owner_arc, dl) {
+                    let _ = o.guard_count();
+                    owner_op_c.store(true, Ordering::Release);
+                };
+            });
+
             let t_s0 = Instant::now();
-            assert!(owner_check.try_lock().is_ok());
             // G-M1 audit: real current Instant (no backdated clock); enforces full EXIT_BOUND = 9 s.
             ctrl_s.handle_run_event_exit(&*sink_s, t_s0);
             let elapsed_s = t_s0.elapsed();
+            owner_probe_jh.join().unwrap();
+            assert!(
+                owner_op_during_l7.load(Ordering::Acquire),
+                "L6 / T-L13: real client's owner lock must be free and usable during stalled L7"
+            );
             assert!(
                 elapsed_s >= Duration::from_millis(8500) && elapsed_s <= Duration::from_millis(10_500),
                 "T-L13 stalled L7 must expire at real EXIT_BOUND (9 s), got {elapsed_s:?}"
@@ -7293,12 +7358,17 @@ mod tests {
                 }
                 assert!(dead, "stalled L7 expiry must SIGKILL child");
             }
+            let _ = ps_tx.send(());
+            p_s.join().unwrap();
+            let _ = std::fs::remove_file(&tmp_s);
         });
 
         h_wedge.join().unwrap();
         h_stall.join().unwrap();
 
-        // 4. Allow -> Exit and confirm_quit -> Exit coalesce and emit exactly 1 terminal
+        // 4. (L7) Allow -> Exit and confirm_quit -> Exit run with real SpawnedServe children,
+        //    coalesce and emit exactly 1 terminal, Exit joins the in-flight stop (not a no-op
+        //    before completion), and the child is reaped and gone within EXIT_BOUND.
         let tmp = std::env::temp_dir().join(format!("madc-tl13-allow-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
         let l = UnixListener::bind(&tmp).unwrap();
@@ -7319,36 +7389,164 @@ mod tests {
             let _ = p_done_rx.recv_timeout(Duration::from_secs(5));
         });
 
-        // Allow -> Exit
-        let sink_a = Arc::new(TestSink::default());
-        let cli_a = SocketClient::connect_existing_with_sink(tmp.to_str().unwrap(), Arc::clone(&sink_a) as Arc<dyn EventSink>).unwrap();
-        let ctrl_a = DesktopController::new();
-        ctrl_a.set_client_for_test(cli_a);
-        assert_eq!(ctrl_a.handle_close_or_exit_at(&*sink_a, Instant::now()), CloseDecision::AllowExit);
-        // Subsequent close coalesces; Exit joins with zero second terminal
-        assert_eq!(ctrl_a.handle_close_or_exit_at(&*sink_a, Instant::now()), CloseDecision::Coalesce);
-        ctrl_a.handle_run_event_exit(&*sink_a, Instant::now());
-        let evs_a = sink_a.engine_events.lock().unwrap();
-        let terms_a: Vec<_> = evs_a.iter().filter(|(_, v)| v["method"] == "madc/transport-closed").collect();
-        assert_eq!(terms_a.len(), 1);
-        assert_eq!(terms_a[0].1["params"]["reason"], "exit");
+        // Allow -> Exit with real SpawnedServe + barrier proving Exit joins the in-flight stop
+        {
+            let mut c_a = Command::new("/bin/sh")
+                .arg("-c")
+                .arg("cat >/dev/null; exit 0")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid_a = c_a.id();
+            let stdin_a = c_a.stdin.take();
+            let shared_a = SharedChild::new(c_a);
+            let l7_runs_a = Arc::new(AtomicU64::new(0));
+            let l7_runs_a_c = Arc::clone(&l7_runs_a);
+            let (l7_in_tx, l7_in_rx) = mpsc::sync_channel::<()>(1);
+            let (l7_go_tx, l7_go_rx) = mpsc::sync_channel::<()>(1);
+            let l7_go_rx = Arc::new(Mutex::new(l7_go_rx));
+            let hooks_a = Arc::new(TestStopHooks {
+                on_l7_thread: Some(Arc::new(move |_| {
+                    l7_runs_a_c.fetch_add(1, Ordering::AcqRel);
+                    let _ = l7_in_tx.send(());
+                    let _ = l7_go_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                })),
+                ..Default::default()
+            });
+            let sink_a = Arc::new(TestSink::default());
+            let cli_a = SocketClient::connect_existing_with_sink_and_hooks(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink_a) as Arc<dyn EventSink>,
+                Some(SpawnedServe {
+                    child: shared_a.clone(),
+                    stdin: stdin_a,
+                    stderr_buf: Arc::new(Mutex::new(String::new())),
+                    stderr_done: None,
+                    stderr_thread: None,
+                    initialized: true,
+                    skip_drop_stop: false,
+                }),
+                Some(hooks_a),
+            )
+            .unwrap();
+            let ctrl_a = Arc::new(DesktopController::new());
+            ctrl_a.set_client_for_test(cli_a);
+            let t_a0 = Instant::now();
+            assert_eq!(ctrl_a.handle_close_or_exit_at(&*sink_a, t_a0), CloseDecision::AllowExit);
+            // Subsequent close coalesces.
+            assert_eq!(ctrl_a.handle_close_or_exit_at(&*sink_a, Instant::now()), CloseDecision::Coalesce);
+            l7_in_rx.recv_timeout(Duration::from_secs(2)).expect("L7: allow started L7 worker");
+            assert!(!shared_a.is_reaped(), "L7: worker still held before Exit joins");
 
-        // confirm_quit -> Exit
-        let sink_q = Arc::new(TestSink::default());
-        let cli_q = SocketClient::connect_existing_with_sink(tmp.to_str().unwrap(), Arc::clone(&sink_q) as Arc<dyn EventSink>).unwrap();
-        cli_q.inner.owner.lock().unwrap().in_flight_turn_ids.insert("turn_q".into(), "thr_q".into());
-        let ctrl_q = DesktopController::new();
-        ctrl_q.set_client_for_test(cli_q);
-        let now_q = Instant::now();
-        let CloseDecision::PreventQuitRequested { epoch: eq, request_id: rq } =
-            ctrl_q.handle_close_or_exit_at(&*sink_q, now_q)
-        else { panic!() };
-        assert!(ctrl_q.confirm_quit_at(eq, rq, &*sink_q, now_q).accepted);
-        ctrl_q.handle_run_event_exit(&*sink_q, now_q);
-        let evs_q = sink_q.engine_events.lock().unwrap();
-        let terms_q: Vec<_> = evs_q.iter().filter(|(_, v)| v["method"] == "madc/transport-closed").collect();
-        assert_eq!(terms_q.len(), 1);
-        assert_eq!(terms_q[0].1["params"]["reason"], "exit");
+            let (exit_done_tx, exit_done_rx) = mpsc::sync_channel::<()>(1);
+            let ctrl_a_bg = Arc::clone(&ctrl_a);
+            let sink_a_bg = Arc::clone(&sink_a);
+            let exit_jh = thread::spawn(move || {
+                ctrl_a_bg.handle_run_event_exit(&*sink_a_bg, Instant::now());
+                let _ = exit_done_tx.send(());
+            });
+            // Exit must NOT return while the in-flight stop is still running (proves join).
+            assert!(
+                exit_done_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+                "L7 (allow->Exit): Exit must join the in-flight stop, not return early"
+            );
+            let _ = l7_go_tx.send(());
+            exit_done_rx.recv_timeout(Duration::from_secs(3)).expect("L7: Exit completes once joined stop finishes");
+            exit_jh.join().unwrap();
+
+            assert!(t_a0.elapsed() <= EXIT_BOUND, "L7 (allow->Exit): must finish within EXIT_BOUND");
+            assert_eq!(l7_runs_a.load(Ordering::Acquire), 1, "L7 (allow->Exit): single L7 worker");
+            assert!(shared_a.is_reaped(), "L7 (allow->Exit): child must be reaped upon Exit return");
+            unsafe {
+                assert_ne!(libc::kill(pid_a as libc::pid_t, 0), 0, "L7 (allow->Exit): child pid must be gone");
+            }
+            let evs_a = sink_a.engine_events.lock().unwrap();
+            let terms_a: Vec<_> = evs_a.iter().filter(|(_, v)| v["method"] == "madc/transport-closed").collect();
+            assert_eq!(terms_a.len(), 1);
+            assert_eq!(terms_a[0].1["params"]["reason"], "exit");
+        }
+
+        // confirm_quit -> Exit with real SpawnedServe + barrier proving Exit joins the in-flight stop
+        {
+            let mut c_q = Command::new("/bin/sh")
+                .arg("-c")
+                .arg("cat >/dev/null; exit 0")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid_q = c_q.id();
+            let stdin_q = c_q.stdin.take();
+            let shared_q = SharedChild::new(c_q);
+            let l7_runs_q = Arc::new(AtomicU64::new(0));
+            let l7_runs_q_c = Arc::clone(&l7_runs_q);
+            let (l7_in_tx, l7_in_rx) = mpsc::sync_channel::<()>(1);
+            let (l7_go_tx, l7_go_rx) = mpsc::sync_channel::<()>(1);
+            let l7_go_rx = Arc::new(Mutex::new(l7_go_rx));
+            let hooks_q = Arc::new(TestStopHooks {
+                on_l7_thread: Some(Arc::new(move |_| {
+                    l7_runs_q_c.fetch_add(1, Ordering::AcqRel);
+                    let _ = l7_in_tx.send(());
+                    let _ = l7_go_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                })),
+                ..Default::default()
+            });
+            let sink_q = Arc::new(TestSink::default());
+            let cli_q = SocketClient::connect_existing_with_sink_and_hooks(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink_q) as Arc<dyn EventSink>,
+                Some(SpawnedServe {
+                    child: shared_q.clone(),
+                    stdin: stdin_q,
+                    stderr_buf: Arc::new(Mutex::new(String::new())),
+                    stderr_done: None,
+                    stderr_thread: None,
+                    initialized: true,
+                    skip_drop_stop: false,
+                }),
+                Some(hooks_q),
+            )
+            .unwrap();
+            cli_q.inner.owner.lock().unwrap().in_flight_turn_ids.insert("turn_q".into(), "thr_q".into());
+            let ctrl_q = Arc::new(DesktopController::new());
+            ctrl_q.set_client_for_test(cli_q);
+            let now_q = Instant::now();
+            let CloseDecision::PreventQuitRequested { epoch: eq, request_id: rq } =
+                ctrl_q.handle_close_or_exit_at(&*sink_q, now_q)
+            else { panic!() };
+            assert!(ctrl_q.confirm_quit_at(eq, rq, &*sink_q, now_q).accepted);
+            l7_in_rx.recv_timeout(Duration::from_secs(2)).expect("L7: confirm_quit started L7 worker");
+            assert!(!shared_q.is_reaped(), "L7: worker still held before Exit joins");
+
+            let (exit_done_tx, exit_done_rx) = mpsc::sync_channel::<()>(1);
+            let ctrl_q_bg = Arc::clone(&ctrl_q);
+            let sink_q_bg = Arc::clone(&sink_q);
+            let exit_jh = thread::spawn(move || {
+                ctrl_q_bg.handle_run_event_exit(&*sink_q_bg, Instant::now());
+                let _ = exit_done_tx.send(());
+            });
+            assert!(
+                exit_done_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+                "L7 (confirm_quit->Exit): Exit must join the in-flight stop, not return early"
+            );
+            let _ = l7_go_tx.send(());
+            exit_done_rx.recv_timeout(Duration::from_secs(3)).expect("L7: Exit completes once joined stop finishes");
+            exit_jh.join().unwrap();
+
+            assert!(now_q.elapsed() <= EXIT_BOUND, "L7 (confirm_quit->Exit): must finish within EXIT_BOUND");
+            assert_eq!(l7_runs_q.load(Ordering::Acquire), 1, "L7 (confirm_quit->Exit): single L7 worker");
+            assert!(shared_q.is_reaped(), "L7 (confirm_quit->Exit): child must be reaped upon Exit return");
+            unsafe {
+                assert_ne!(libc::kill(pid_q as libc::pid_t, 0), 0, "L7 (confirm_quit->Exit): child pid must be gone");
+            }
+            let evs_q = sink_q.engine_events.lock().unwrap();
+            let terms_q: Vec<_> = evs_q.iter().filter(|(_, v)| v["method"] == "madc/transport-closed").collect();
+            assert_eq!(terms_q.len(), 1);
+            assert_eq!(terms_q[0].1["params"]["reason"], "exit");
+        }
 
         let _ = p_done_tx.send(());
         p.join().unwrap();
@@ -7819,6 +8017,10 @@ mod tests {
                     "H-2 ({caller}): Tier 3 inline last resort must issue exactly one lock-guarded kill()"
                 );
                 assert!(
+                    !shared.is_reaped(),
+                    "L3 / T-L13f ({caller}): Tier 3 inline last resort must NOT reap or run SpawnedServe::drop stop"
+                );
+                assert!(
                     shared.reap_bounded(Duration::from_secs(2)).is_some(),
                     "H-2 ({caller}): killed child must terminate"
                 );
@@ -8059,17 +8261,30 @@ mod tests {
 
         // Overflow (Erratum 2 §6 item 4 / T-L9b): a notification with a DIFFERENT turn.id for the
         // same entry is F2 (`invalid-frame`) — never overwrites, never drops silently, never grows a list.
+        // Cover BOTH `turn/started` AND `turn/completed` (L5).
         let ov_err = o
             .observe_turn_notification(
                 "turn/started",
                 &json!({"turn":{"id":"t_other","threadId":"thr_b","status":"inProgress","items":[],"error":null,"startedAt":2,"completedAt":null}}),
             )
-            .expect_err("T-L9b: different turn.id for same pending start entry must be F2");
+            .expect_err("T-L9b: different turn.id on turn/started for same pending start entry must be F2");
         assert!(ov_err.contains("invalid-frame"), "got: {ov_err}");
         assert_eq!(
             o.pre_id_buffers.get(&101).unwrap().turn_id.as_deref(),
             Some("t_0"),
             "T-L9b: overflow must not overwrite held turn_id"
+        );
+        let ov_comp_err = o
+            .observe_turn_notification(
+                "turn/completed",
+                &json!({"turn":{"id":"t_other_comp","threadId":"thr_b","status":"completed","items":[],"error":null,"startedAt":2,"completedAt":3}}),
+            )
+            .expect_err("L5 / T-L9b: different turn.id on turn/completed for same pending start entry must be F2");
+        assert!(ov_comp_err.contains("invalid-frame"), "got: {ov_comp_err}");
+        assert_eq!(
+            o.pre_id_buffers.get(&101).unwrap().turn_id.as_deref(),
+            Some("t_0"),
+            "L5 / T-L9b: turn/completed overflow must not overwrite held turn_id"
         );
 
         // Clear on refusal/error.
@@ -8121,7 +8336,7 @@ mod tests {
         let listener = UnixListener::bind(&tmp).unwrap();
         let (peer_done_tx, peer_done_rx) = mpsc::sync_channel::<()>(1);
         let peer = thread::spawn(move || {
-            for case in 0..3 {
+            for case in 0..4 {
                 let (s, _) = listener.accept().unwrap();
                 let mut w = s.try_clone().unwrap();
                 let mut r = BufReader::new(s);
@@ -8162,12 +8377,19 @@ mod tests {
                     let v2: Value = serde_json::from_str(&req2).unwrap();
                     writeln!(w, "{}", json!({"id":v2["id"],"result":{"turn":{"id":"turn_done","threadId":"thr_1","status":"inProgress","items":[],"error":null,"startedAt":13,"completedAt":null}}})).unwrap();
                     w.flush().unwrap();
-                } else {
+                } else if case == 2 {
                     // Case 2 (T-L9b): while one turn/start is pending on thr_ov, send two
-                    // notifications with DIFFERENT turn ids -> F2 invalid-frame!
+                    // turn/started notifications with DIFFERENT turn ids -> F2 invalid-frame!
                     let BoundedLine::Line(_) = read_bounded_line(&mut r, &mut buf) else { panic!() };
                     writeln!(w, "{}", json!({"method":"turn/started","params":{"turn":{"id":"turn_ov_1","threadId":"thr_ov","status":"inProgress","items":[],"error":null,"startedAt":1,"completedAt":null}}})).unwrap();
                     writeln!(w, "{}", json!({"method":"turn/started","params":{"turn":{"id":"turn_ov_2","threadId":"thr_ov","status":"inProgress","items":[],"error":null,"startedAt":2,"completedAt":null}}})).unwrap();
+                    w.flush().unwrap();
+                } else {
+                    // Case 3 (L5 / T-L9b): while one turn/start is pending on thr_ov_comp, send
+                    // turn/started for turn_ovc_1 then turn/completed for a DIFFERENT turn id -> F2!
+                    let BoundedLine::Line(_) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                    writeln!(w, "{}", json!({"method":"turn/started","params":{"turn":{"id":"turn_ovc_1","threadId":"thr_ov_comp","status":"inProgress","items":[],"error":null,"startedAt":1,"completedAt":null}}})).unwrap();
+                    writeln!(w, "{}", json!({"method":"turn/completed","params":{"turn":{"id":"turn_ovc_2","threadId":"thr_ov_comp","status":"completed","items":[],"error":null,"startedAt":2,"completedAt":3}}})).unwrap();
                     w.flush().unwrap();
                 }
                 let _ = peer_done_rx.recv_timeout(Duration::from_secs(5));
@@ -8305,6 +8527,46 @@ mod tests {
         assert_eq!(terms3[0].1["params"]["reason"], "invalid-frame");
         assert!(c3.inner.owner.lock().unwrap().pre_id_buffers.is_empty());
         c3.disconnect();
+        let _ = peer_done_tx.send(());
+
+        // Case 3 (L5 / T-L9b): live pre-id buffer overflow via `turn/completed` with a DIFFERENT
+        // turn.id than the buffered `turn/started` -> F2 invalid-frame, 1 terminal, pending turn/start fails.
+        let sink4 = Arc::new(TestSink::default());
+        let c4 = SocketClient::connect_existing_with_sink(
+            tmp.to_str().unwrap(),
+            Arc::clone(&sink4) as Arc<dyn EventSink>,
+        )
+        .unwrap();
+        let ov_comp_rpc_err = c4
+            .request(
+                "turn/start",
+                json!({"threadId":"thr_ov_comp","input":[{"type":"text","text":"ovc"}]}),
+            )
+            .expect_err("L5 / T-L9b: pre-id buffer overflow on turn/completed must fail pending turn/start");
+        assert_eq!(ov_comp_rpc_err, "engine socket closed before response");
+        let wait_ovc = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_ovc
+            && !sink4
+                .engine_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, v)| v["method"] == "madc/transport-closed")
+        {
+            thread::yield_now();
+        }
+        let terms4: Vec<_> = sink4
+            .engine_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, v)| v["method"] == "madc/transport-closed")
+            .cloned()
+            .collect();
+        assert_eq!(terms4.len(), 1, "L5 / T-L9b: exactly one terminal on turn/completed overflow");
+        assert_eq!(terms4[0].1["params"]["reason"], "invalid-frame");
+        assert!(c4.inner.owner.lock().unwrap().pre_id_buffers.is_empty());
+        c4.disconnect();
         let _ = peer_done_tx.send(());
 
         peer.join().unwrap();
@@ -10291,6 +10553,10 @@ mod tests {
                 assert!(pipe_ran.load(Ordering::Acquire));
                 assert!(shut_ran.load(Ordering::Acquire));
                 assert_eq!(shared.kill_count(), 1);
+                assert!(
+                    !shared.is_reaped(),
+                    "L3 / T-L13f: inline last resort must NOT reap or run SpawnedServe::drop stop"
+                );
                 // Subsequent RunEvent::Exit joins the already-done stop immediately as a no-op!
                 drop(held_owner);
                 let w0 = Instant::now();
@@ -10315,8 +10581,9 @@ mod tests {
         }
 
         // 3. Late RunEvent::Exit after exit_started caps its per-handler EXIT_LOCK_WAIT at
-        //    first_seen + EXIT_BOUND across BOTH request lock (`client`) and `owner` (r27 L3, r28 L5).
-        for hold_which in ["client", "owner"] {
+        //    first_seen + EXIT_BOUND across ALL THREE locks (`client`, `owner`, `write_half`)
+        //    (r27 L3, r28 L5, Argus r4 L1).
+        for hold_which in ["client", "owner", "write_half"] {
             let tmp = std::env::temp_dir().join(format!("madc-late-exit-{hold_which}-{pid}.sock"));
             let _ = std::fs::remove_file(&tmp);
             let listener = UnixListener::bind(&tmp).unwrap();
@@ -10365,6 +10632,11 @@ mod tests {
             } else {
                 None
             };
+            let _write_half_hold = if hold_which == "write_half" {
+                Some(cli.inner.write_half.lock().unwrap())
+            } else {
+                None
+            };
 
             let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
             let ctrl_c = Arc::clone(&ctrl);
@@ -10379,7 +10651,8 @@ mod tests {
             *fake_now.lock().unwrap() = t0 + EXIT_BOUND;
             done_rx
                 .recv_timeout(Duration::from_secs(2))
-                .expect("r27 L3 / r28 L5: late Exit must cap lock wait at EXIT_BOUND (0.5 s), not full 2 s EXIT_LOCK_WAIT");
+                .expect("r27 L3 / r28 L5 / L1: late Exit must cap lock wait at EXIT_BOUND (0.5 s), not full 2 s EXIT_LOCK_WAIT or uncapped wait");
+            drop(_write_half_hold);
             drop(_owner_hold);
             drop(_client_hold);
             exit_jh.join().unwrap();
@@ -10489,6 +10762,10 @@ mod tests {
                 assert_eq!(shared.kill_count(), 1, "T-L7f (tier3={tier3}, {mode}): step (c)/(c') must kill child");
                 if tier3 {
                     assert_eq!(grace_polls.load(Ordering::Acquire), 0, "T-L13f R4 cleanup: zero grace polls on inline last resort");
+                    assert!(
+                        !shared.is_reaped(),
+                        "L3 / T-L13f R4 cleanup: inline last resort must NOT reap or run SpawnedServe::drop stop"
+                    );
                 }
                 assert!(
                     shared.reap_bounded(Duration::from_secs(2)).is_some(),
@@ -10500,5 +10777,926 @@ mod tests {
                 let _ = std::fs::remove_file(&tmp);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn erratum2_exit_lock_wait_constant_per_handler_and_shared_bound_m1() {
+        let pid = std::process::id();
+
+        // M1(a): Pin EXIT_LOCK_WAIT constant == 2 s (Erratum 2 §3.1) and verify behavioral expiry at 2 s.
+        assert_eq!(
+            EXIT_LOCK_WAIT,
+            Duration::from_secs(2),
+            "M1(a): EXIT_LOCK_WAIT must be pinned at 2 s per Erratum 2 §3.1"
+        );
+
+        let spawn_dummy_peer = |sock_path: &PathBuf| -> (mpsc::SyncSender<()>, thread::JoinHandle<()>) {
+            let _ = std::fs::remove_file(sock_path);
+            let listener = UnixListener::bind(sock_path).unwrap();
+            let (p_tx, p_rx) = mpsc::sync_channel::<()>(1);
+            let peer = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut buf = Vec::new();
+                let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                let v: Value = serde_json::from_str(&req).unwrap();
+                writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                w.flush().unwrap();
+                let _ = p_rx.recv_timeout(Duration::from_secs(5));
+            });
+            (p_tx, peer)
+        };
+
+        // M1(a) behavioral check: with owner held, Exit expires at 2.1 s (NOT 4 s).
+        {
+            let tmp = std::env::temp_dir().join(format!("madc-m1a-{pid}.sock"));
+            let (p_tx, peer) = spawn_dummy_peer(&tmp);
+            let t0 = Instant::now();
+            let fake_now = Arc::new(Mutex::new(t0));
+            let clock_reads = Arc::new(AtomicU64::new(0));
+            let now_fn: Arc<dyn Fn() -> Instant + Send + Sync> = {
+                let c = Arc::clone(&fake_now);
+                let r = Arc::clone(&clock_reads);
+                Arc::new(move || {
+                    r.fetch_add(1, Ordering::AcqRel);
+                    *c.lock().unwrap()
+                })
+            };
+            let sink = Arc::new(TestSink::default());
+            let cli = SocketClient::connect_existing_with_sink(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+            )
+            .unwrap();
+            let ctrl = Arc::new(DesktopController::new());
+            ctrl.set_clock_for_test(Arc::clone(&now_fn));
+            ctrl.set_client_for_test(cli.clone());
+
+            let held_owner = cli.inner.owner.lock().unwrap();
+            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+            let ctrl_c = Arc::clone(&ctrl);
+            let sink_c = Arc::clone(&sink);
+            let jh = thread::spawn(move || {
+                ctrl_c.handle_run_event_exit(&*sink_c, t0);
+                let _ = done_tx.send(());
+            });
+            let dl = Instant::now() + Duration::from_secs(2);
+            while clock_reads.load(Ordering::Acquire) == 0 && Instant::now() < dl {
+                thread::yield_now();
+            }
+            // At t0 + 1.9 s: must still be waiting (strictly < 2 s).
+            *fake_now.lock().unwrap() = t0 + Duration::from_millis(1900);
+            let r_before = clock_reads.load(Ordering::Acquire);
+            let dl2 = Instant::now() + Duration::from_secs(2);
+            while clock_reads.load(Ordering::Acquire) <= r_before + 1 && Instant::now() < dl2 {
+                thread::yield_now();
+            }
+            assert!(done_rx.try_recv().is_err(), "M1(a): Exit must not expire before 2 s");
+            // At t0 + 2.1 s: MUST expire (kills EXIT_LOCK_WAIT = 4 s).
+            *fake_now.lock().unwrap() = t0 + Duration::from_millis(2100);
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("M1(a): Exit must expire at 2 s EXIT_LOCK_WAIT, not 4 s");
+            drop(held_owner);
+            jh.join().unwrap();
+            let _ = p_tx.send(());
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+        }
+
+        // M1(b): Late Exit at t0 + 3 s (after first_seen = t0, still well inside EXIT_BOUND = t0 + 9 s)
+        // MUST get its own full 2 s EXIT_LOCK_WAIT (until t0 + 5 s), NOT count from first_seen (t0 + 2 s).
+        // Test BOTH: (i) held `owner` (exit_started=false, first_seen=t0) AND (ii) real `allow` at t0
+        // followed by late Exit at t0 + 3 s on held `client` and held `write_half`.
+        {
+            // (i) Held `owner` with first_seen = t0, late Exit at t0 + 3 s.
+            let tmp = std::env::temp_dir().join(format!("madc-m1b-owner-{pid}.sock"));
+            let (p_tx, peer) = spawn_dummy_peer(&tmp);
+            let t0 = Instant::now();
+            let t_late = t0 + Duration::from_secs(3);
+            let fake_now = Arc::new(Mutex::new(t_late));
+            let clock_reads = Arc::new(AtomicU64::new(0));
+            let now_fn: Arc<dyn Fn() -> Instant + Send + Sync> = {
+                let c = Arc::clone(&fake_now);
+                let r = Arc::clone(&clock_reads);
+                Arc::new(move || {
+                    r.fetch_add(1, Ordering::AcqRel);
+                    *c.lock().unwrap()
+                })
+            };
+            let sink = Arc::new(TestSink::default());
+            let cli = SocketClient::connect_existing_with_sink(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+            )
+            .unwrap();
+            let ctrl = Arc::new(DesktopController::new());
+            ctrl.set_clock_for_test(Arc::clone(&now_fn));
+            ctrl.set_client_for_test(cli.clone());
+            ctrl.record_or_get_first_starter(t0);
+
+            let held_owner = cli.inner.owner.lock().unwrap();
+            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+            let ctrl_c = Arc::clone(&ctrl);
+            let sink_c = Arc::clone(&sink);
+            let jh = thread::spawn(move || {
+                ctrl_c.handle_run_event_exit(&*sink_c, t_late);
+                let _ = done_tx.send(());
+            });
+            // Wait for Exit to poll clock at t0 + 3 s and then advance to t0 + 4.5 s (1.5 s into its
+            // own 2 s wait, well past first_seen + 2 s = t0 + 2 s!).
+            let dl = Instant::now() + Duration::from_secs(2);
+            while clock_reads.load(Ordering::Acquire) == 0 && Instant::now() < dl {
+                thread::yield_now();
+            }
+            *fake_now.lock().unwrap() = t0 + Duration::from_millis(4500);
+            let r_mid = clock_reads.load(Ordering::Acquire);
+            let dl2 = Instant::now() + Duration::from_secs(2);
+            while clock_reads.load(Ordering::Acquire) <= r_mid + 2
+                && done_rx.try_recv().is_err()
+                && Instant::now() < dl2
+            {
+                thread::yield_now();
+            }
+            assert!(
+                done_rx.try_recv().is_err(),
+                "M1(b): late Exit at t0+3s must still be waiting on held owner at t0+4.5s (own 2s, not first_seen+2s)"
+            );
+            // Release owner at t0 + 4.5 s -> Exit must acquire owner and emit Closed("exit")!
+            drop(held_owner);
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("M1(b): Exit must complete once owner is released inside its own 2 s window");
+            jh.join().unwrap();
+            let exit_terms = sink
+                .engine_events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, v)| v["method"] == "madc/transport-closed" && v["params"]["reason"] == "exit")
+                .count();
+            assert_eq!(
+                exit_terms, 1,
+                "M1(b): late Exit must have acquired owner within its own 2 s and closed cleanly"
+            );
+            let _ = p_tx.send(());
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+        }
+
+        for hold_which in ["client", "write_half"] {
+            // (ii) Real `allow` at t0, then late Exit at t0 + 3 s with `client` or `write_half` held.
+            let tmp = std::env::temp_dir().join(format!("madc-m1b-allow-{hold_which}-{pid}.sock"));
+            let (p_tx, peer) = spawn_dummy_peer(&tmp);
+            let t0 = Instant::now();
+            let fake_now = Arc::new(Mutex::new(t0));
+            let clock_reads = Arc::new(AtomicU64::new(0));
+            let now_fn: Arc<dyn Fn() -> Instant + Send + Sync> = {
+                let c = Arc::clone(&fake_now);
+                let r = Arc::clone(&clock_reads);
+                Arc::new(move || {
+                    r.fetch_add(1, Ordering::AcqRel);
+                    *c.lock().unwrap()
+                })
+            };
+            let sink = Arc::new(TestSink::default());
+            let cli = SocketClient::connect_existing_with_sink(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+            )
+            .unwrap();
+            let ctrl = Arc::new(DesktopController::new());
+            ctrl.set_clock_for_test(Arc::clone(&now_fn));
+            ctrl.set_client_for_test(cli.clone());
+
+            // First starter: real AllowExit at t0 (records first_starter_at = t0).
+            assert_eq!(ctrl.handle_close_or_exit_at(&*sink, t0), CloseDecision::AllowExit);
+            let t_late = t0 + Duration::from_secs(3);
+            *fake_now.lock().unwrap() = t_late;
+            clock_reads.store(0, Ordering::Release);
+
+            let held_client = if hold_which == "client" {
+                Some(ctrl.client.lock().unwrap())
+            } else {
+                None
+            };
+            let held_wh = if hold_which == "write_half" {
+                Some(cli.inner.write_half.lock().unwrap())
+            } else {
+                None
+            };
+
+            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+            let ctrl_c = Arc::clone(&ctrl);
+            let sink_c = Arc::clone(&sink);
+            let jh = thread::spawn(move || {
+                ctrl_c.handle_run_event_exit(&*sink_c, t_late);
+                let _ = done_tx.send(());
+            });
+            let dl = Instant::now() + Duration::from_secs(2);
+            while clock_reads.load(Ordering::Acquire) == 0 && Instant::now() < dl {
+                thread::yield_now();
+            }
+            *fake_now.lock().unwrap() = t0 + Duration::from_millis(4500);
+            let r_mid = clock_reads.load(Ordering::Acquire);
+            let dl2 = Instant::now() + Duration::from_secs(2);
+            while clock_reads.load(Ordering::Acquire) <= r_mid + 2
+                && done_rx.try_recv().is_err()
+                && Instant::now() < dl2
+            {
+                thread::yield_now();
+            }
+            assert!(
+                done_rx.try_recv().is_err(),
+                "M1(b) allow->Exit ({hold_which}): late Exit at t0+3s must still wait at t0+4.5s (own 2s)"
+            );
+            drop(held_wh);
+            drop(held_client);
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("M1(b) allow->Exit: Exit must complete after lock release");
+            jh.join().unwrap();
+            assert!(
+                ctrl.client.lock().unwrap().is_none(),
+                "M1(b) allow->Exit ({hold_which}): Exit must have acquired and taken client"
+            );
+            let _ = p_tx.send(());
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+        }
+
+        // M1(c): Shared single 2 s EXIT_LOCK_WAIT across `client` AND `owner` (never stacked to 4 s!).
+        // Hold BOTH `ctrl.client` and `cli.inner.owner`: spend 1.5 s on `client`, release `client`,
+        // then advance to 2.1 s total while `owner` is still held -> wedge MUST fire at 2 s total!
+        {
+            let tmp = std::env::temp_dir().join(format!("madc-m1c-{pid}.sock"));
+            let (p_tx, peer) = spawn_dummy_peer(&tmp);
+            let t0 = Instant::now();
+            let fake_now = Arc::new(Mutex::new(t0));
+            let clock_reads = Arc::new(AtomicU64::new(0));
+            let now_fn: Arc<dyn Fn() -> Instant + Send + Sync> = {
+                let c = Arc::clone(&fake_now);
+                let r = Arc::clone(&clock_reads);
+                Arc::new(move || {
+                    r.fetch_add(1, Ordering::AcqRel);
+                    *c.lock().unwrap()
+                })
+            };
+            let sink = Arc::new(TestSink::default());
+            let cli = SocketClient::connect_existing_with_sink(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+            )
+            .unwrap();
+            let ctrl = Arc::new(DesktopController::new());
+            ctrl.set_clock_for_test(Arc::clone(&now_fn));
+            ctrl.set_client_for_test(cli.clone());
+
+            let held_client = ctrl.client.lock().unwrap();
+            let held_owner = cli.inner.owner.lock().unwrap();
+            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+            let ctrl_c = Arc::clone(&ctrl);
+            let sink_c = Arc::clone(&sink);
+            let jh = thread::spawn(move || {
+                ctrl_c.handle_run_event_exit(&*sink_c, t0);
+                let _ = done_tx.send(());
+            });
+
+            // 1. Spend 1.5 s blocked on `ctrl.client`.
+            let dl1 = Instant::now() + Duration::from_secs(2);
+            while clock_reads.load(Ordering::Acquire) == 0 && Instant::now() < dl1 {
+                thread::yield_now();
+            }
+            *fake_now.lock().unwrap() = t0 + Duration::from_millis(1500);
+            let r1 = clock_reads.load(Ordering::Acquire);
+            let dl2 = Instant::now() + Duration::from_secs(2);
+            while clock_reads.load(Ordering::Acquire) <= r1 + 1 && Instant::now() < dl2 {
+                thread::yield_now();
+            }
+            assert!(done_rx.try_recv().is_err(), "M1(c): must still wait on client at 1.5 s");
+
+            // 2. Release `ctrl.client` while keeping `owner` held -> Exit takes client and blocks on `owner`.
+            drop(held_client);
+            let dl3 = Instant::now() + Duration::from_secs(2);
+            while !ctrl.client.try_lock().is_ok_and(|g| g.is_none()) && Instant::now() < dl3 {
+                thread::yield_now();
+            }
+            assert!(
+                ctrl.client.lock().unwrap().is_none(),
+                "M1(c): Exit must have acquired client after 1.5 s wait"
+            );
+            let r2 = clock_reads.load(Ordering::Acquire);
+            let dl4 = Instant::now() + Duration::from_secs(2);
+            while clock_reads.load(Ordering::Acquire) <= r2 + 1 && Instant::now() < dl4 {
+                thread::yield_now();
+            }
+            assert!(done_rx.try_recv().is_err(), "M1(c): must still wait on owner at 1.5 s total");
+
+            // 3. Advance fake clock to 2.1 s total (1.5 s + 0.6 s < 3.5 s if owner got a fresh 2 s!).
+            //    Wedge MUST fire now at 2 s total!
+            *fake_now.lock().unwrap() = t0 + Duration::from_millis(2100);
+            let expired = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            drop(held_owner);
+            jh.join().unwrap();
+            assert!(
+                expired,
+                "M1(c): Exit client+owner waits must share ONE 2 s EXIT_LOCK_WAIT (wedge at 2.1 s, not stacked 3.5 s/4 s)"
+            );
+            assert!(ctrl.exit_started.load(Ordering::Acquire));
+
+            let _ = p_tx.send(());
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn erratum2_shared_child_lock_released_during_grace_sleep_l2() {
+        // L2 (Erratum 2 §3.3): `SharedChild` mutex MUST be held only around `try_wait()` and
+        // released across the 20 ms grace sleep — never held during `thread::sleep`.
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("cat >/dev/null; exec sleep 40")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let shared = SharedChild::new(child);
+
+        let poll_count = Arc::new(AtomicU64::new(0));
+        let poll_count_c = Arc::clone(&poll_count);
+        let (first_poll_tx, first_poll_rx) = mpsc::sync_channel::<()>(1);
+        let first_tx_m = Arc::new(Mutex::new(Some(first_poll_tx)));
+        let hooks = Arc::new(TestStopHooks {
+            on_poll_iter: Some(Arc::new(move || {
+                let n = poll_count_c.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    if let Some(tx) = first_tx_m.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }
+            })),
+            ..Default::default()
+        });
+
+        let stop_arc = Arc::new(Mutex::new(StopState {
+            cancel_write: None,
+            cancel_stream: None,
+            spawned: Some(SpawnedServe {
+                child: shared.clone(),
+                stdin,
+                stderr_buf: Arc::new(Mutex::new(String::new())),
+                stderr_done: None,
+                stderr_thread: None,
+                initialized: true,
+                skip_drop_stop: false,
+            }),
+            in_flight: None,
+            hooks: Some(hooks),
+            reader_done: Arc::new(AtomicBool::new(false)),
+        }));
+
+        let deadline = Instant::now() + Duration::from_millis(250);
+        stop_child_async(&stop_arc, deadline);
+        first_poll_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("L2: stop worker must enter grace poll loop");
+
+        // Probe `shared.0.try_lock()` continuously across >= 4 real 20 ms grace sleeps (poll_count >= 5).
+        // Track the longest continuous span where `try_lock()` returns `Err(WouldBlock)`.
+        let mut max_locked_span = Duration::ZERO;
+        let mut locked_since: Option<Instant> = None;
+        let mut ok_probes: u64 = 0;
+        let probe_deadline = Instant::now() + Duration::from_secs(2);
+        while poll_count.load(Ordering::Acquire) < 5 && Instant::now() < probe_deadline {
+            match shared.0.try_lock() {
+                Ok(g) => {
+                    drop(g);
+                    ok_probes += 1;
+                    if let Some(since) = locked_since.take() {
+                        max_locked_span = max_locked_span.max(since.elapsed());
+                    }
+                }
+                Err(_) => {
+                    let since = *locked_since.get_or_insert_with(Instant::now);
+                    max_locked_span = max_locked_span.max(since.elapsed());
+                }
+            }
+            thread::yield_now();
+        }
+        if let Some(since) = locked_since.take() {
+            max_locked_span = max_locked_span.max(since.elapsed());
+        }
+
+        // Wait for stop worker to finish killing & reaping the child cleanly.
+        stop_child(&stop_arc, Instant::now() + Duration::from_secs(3));
+        assert!(shared.is_reaped(), "L2: child must be reaped after stop deadline");
+        assert!(
+            poll_count.load(Ordering::Acquire) >= 5,
+            "L2: expected >= 5 grace polls across 250 ms deadline, got {}",
+            poll_count.load(Ordering::Acquire)
+        );
+        assert!(ok_probes > 0, "L2: SharedChild lock must be acquirable during grace sleeps");
+        assert!(
+            max_locked_span < Duration::from_millis(8),
+            "L2: SharedChild lock was held continuously for {max_locked_span:?} (must NOT be held across 20 ms grace sleep)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn erratum2_inline_last_resort_no_reap_no_drop_stop_l3() {
+        // L3 (T-L13f / Erratum 2 §3.4 item 3): Tier 3 inline last resort must perform ZERO grace
+        // sleep, ZERO `reap_bounded`, and set `skip_drop_stop = true` so `SpawnedServe::drop`
+        // never runs `try_wait` or `stop()`.
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("cat >/dev/null; exec sleep 40")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let shared = SharedChild::new(child);
+
+        let grace_polls = Arc::new(AtomicU64::new(0));
+        let grace_c = Arc::clone(&grace_polls);
+        let lr_ran = Arc::new(AtomicBool::new(false));
+        let lr_c = Arc::clone(&lr_ran);
+        let spawner: StopWorkerSpawner = Arc::new(move |_| {
+            Err(std::io::Error::new(
+                ErrorKind::WouldBlock,
+                "inject double spawn failure",
+            ))
+        });
+        let hooks = Arc::new(TestStopHooks {
+            spawner: Some(spawner),
+            on_grace_poll_or_sleep: Some(Arc::new(move || {
+                grace_c.fetch_add(1, Ordering::AcqRel);
+            })),
+            on_inline_last_resort: Some(Arc::new(move |_| {
+                lr_c.store(true, Ordering::Release);
+            })),
+            ..Default::default()
+        });
+
+        let stop_arc = Arc::new(Mutex::new(StopState {
+            cancel_write: None,
+            cancel_stream: None,
+            spawned: Some(SpawnedServe {
+                child: shared.clone(),
+                stdin,
+                stderr_buf: Arc::new(Mutex::new(String::new())),
+                stderr_done: None,
+                stderr_thread: None,
+                initialized: true,
+                skip_drop_stop: false,
+            }),
+            in_flight: None,
+            hooks: Some(hooks),
+            reader_done: Arc::new(AtomicBool::new(false)),
+        }));
+
+        let t0 = Instant::now();
+        stop_child(&stop_arc, Instant::now() + Duration::from_secs(5));
+        let elapsed = t0.elapsed();
+
+        assert!(lr_ran.load(Ordering::Acquire), "L3: inline last resort must run on double spawn failure");
+        assert_eq!(grace_polls.load(Ordering::Acquire), 0, "L3: zero grace sleeps/polls on inline last resort");
+        assert_eq!(shared.kill_count(), 1, "L3: exactly one kill() on inline last resort");
+        assert!(
+            !shared.is_reaped(),
+            "L3: inline last resort must NOT call reap_bounded and must set skip_drop_stop=true so SpawnedServe::drop does not reap/stop"
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "L3: inline last resort must return immediately without waiting/reaping, got {elapsed:?}"
+        );
+        // Clean up the killed child only AFTER asserting `!shared.is_reaped()`.
+        assert!(
+            shared.reap_bounded(Duration::from_secs(2)).is_some(),
+            "L3: killed child must be reapable by test cleanup"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn erratum2_socket_client_drop_after_exit_with_stalled_l7_l4() {
+        // L4 (Erratum 2 §3.2): `SocketClientInner::drop` must NOT wait again for `DISCONNECT_STOP_BOUND`
+        // when a stop is already in flight (e.g., dropping client after AllowExit or after RunEvent::Exit
+        // with L7 stalled). Uses real wall clock so Drop's `Instant::now() + DISCONNECT_STOP_BOUND`
+        // would genuinely block 7 s if the `already_stopping` guard were removed!
+        let pid = std::process::id();
+        for mode in ["after_allow_exit", "after_run_event_exit"] {
+            let tmp = std::env::temp_dir().join(format!("madc-l4-{mode}-{pid}.sock"));
+            let _ = std::fs::remove_file(&tmp);
+            let listener = UnixListener::bind(&tmp).unwrap();
+            let (p_tx, p_rx) = mpsc::sync_channel::<()>(1);
+            let peer = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut buf = Vec::new();
+                let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else { panic!() };
+                let v: Value = serde_json::from_str(&req).unwrap();
+                writeln!(w, "{}", json!({"id":v["id"],"result":{"protocolVersion":"madc-m1/1","serverInfo":{"name":"madc-engine","version":"0.0.0"}}})).unwrap();
+                w.flush().unwrap();
+                let _ = p_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            let mut child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg("cat >/dev/null; exec sleep 40")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let stdin = child.stdin.take();
+            let shared = SharedChild::new(child);
+
+            let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+            let entered_m = Arc::new(Mutex::new(Some(entered_tx)));
+            let release_m = Arc::new(Mutex::new(Some(release_rx)));
+            let fake_now = Arc::new(Mutex::new(Instant::now()));
+            let now_fn: Option<Arc<dyn Fn() -> Instant + Send + Sync>> =
+                if mode == "after_run_event_exit" {
+                    let c = Arc::clone(&fake_now);
+                    Some(Arc::new(move || *c.lock().unwrap()))
+                } else {
+                    None
+                };
+            let hooks = Arc::new(TestStopHooks {
+                now_fn: now_fn.clone(),
+                on_poll_iter: Some(Arc::new(move || {
+                    if let Some(tx) = entered_m.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_m.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
+                    }
+                })),
+                ..Default::default()
+            });
+
+            let sink = Arc::new(TestSink::default());
+            let cli = SocketClient::connect_existing_with_sink_and_hooks(
+                tmp.to_str().unwrap(),
+                Arc::clone(&sink) as Arc<dyn EventSink>,
+                Some(SpawnedServe {
+                    child: shared.clone(),
+                    stdin,
+                    stderr_buf: Arc::new(Mutex::new(String::new())),
+                    stderr_done: None,
+                    stderr_thread: None,
+                    initialized: true,
+                    skip_drop_stop: false,
+                }),
+                Some(hooks),
+            )
+            .unwrap();
+            let stop_arc = Arc::clone(&cli.inner.stop_state);
+            let ctrl = Arc::new(DesktopController::new());
+            if let Some(nf) = now_fn.clone() {
+                ctrl.set_clock_for_test(nf);
+            }
+            ctrl.set_client_for_test(cli.clone());
+
+            if mode == "after_allow_exit" {
+                assert_eq!(
+                    ctrl.handle_close_or_exit_at(&*sink, Instant::now()),
+                    CloseDecision::AllowExit
+                );
+                entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("L4: L7 worker must enter stalled poll");
+                // Drop controller's Arc so `cli` is the SOLE remaining reference to SocketClientInner.
+                let _ = ctrl.client.lock().unwrap().take();
+            } else {
+                // Start RunEvent::Exit at current t0, wait until L7 worker enters stalled poll,
+                // advance forward fake clock past EXIT_BOUND so Exit returns promptly while L7 stays
+                // stalled, then reset fake clock to current `Instant::now()` before `drop(cli)` so
+                // Drop's `Instant::now() + DISCONNECT_STOP_BOUND` would block 7 s if not guarded.
+                let t0 = Instant::now();
+                *fake_now.lock().unwrap() = t0;
+                let ctrl_c = Arc::clone(&ctrl);
+                let sink_c = Arc::clone(&sink);
+                let exit_jh = thread::spawn(move || {
+                    ctrl_c.handle_run_event_exit(&*sink_c, t0);
+                });
+                entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("L4: L7 worker must enter stalled poll during RunEvent::Exit");
+                *fake_now.lock().unwrap() = t0 + EXIT_BOUND + Duration::from_millis(50);
+                exit_jh.join().unwrap();
+                assert!(ctrl.client.lock().unwrap().is_none());
+                // Reset clock to real current time so SocketClientInner::drop's 7 s bound is live.
+                *fake_now.lock().unwrap() = Instant::now();
+            }
+
+            // `cli` is now the LAST Arc<SocketClientInner>; dropping it MUST NOT wait for the stalled L7!
+            assert_eq!(Arc::strong_count(&cli.inner), 1);
+            let (dropped_tx, dropped_rx) = mpsc::sync_channel::<()>(1);
+            let drop_jh = thread::spawn(move || {
+                drop(cli);
+                let _ = dropped_tx.send(());
+            });
+            let drop_finished_promptly = dropped_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+            // Always release stalled L7 worker (and expire fake clock if used) before joining/asserting.
+            *fake_now.lock().unwrap() = Instant::now() + EXIT_BOUND;
+            let _ = release_tx.send(());
+            drop_jh.join().unwrap();
+            assert!(
+                drop_finished_promptly,
+                "L4 ({mode}): SocketClientInner::drop must NOT wait again (7 s) while a stop is already in flight"
+            );
+
+            stop_child(&stop_arc, Instant::now() + Duration::from_secs(3));
+            assert!(shared.reap_bounded(Duration::from_secs(2)).is_some());
+            let _ = p_tx.send(());
+            peer.join().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn erratum1_cancel_pipe_fcntl_flags_l9() {
+        // L9 (Erratum 1 §3.2): cancel pipe MUST set FD_CLOEXEC on both ends and O_NONBLOCK on write end.
+        let (read_fd, write_fd) = create_cancel_pipe().expect("create_cancel_pipe must succeed");
+
+        let r_fd_flags = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFD) };
+        assert!(r_fd_flags >= 0, "F_GETFD on cancel pipe read end failed");
+        assert_ne!(
+            r_fd_flags & libc::FD_CLOEXEC,
+            0,
+            "L9: cancel pipe read end must have FD_CLOEXEC set"
+        );
+
+        let w_fd_flags = unsafe { libc::fcntl(write_fd.as_raw_fd(), libc::F_GETFD) };
+        assert!(w_fd_flags >= 0, "F_GETFD on cancel pipe write end failed");
+        assert_ne!(
+            w_fd_flags & libc::FD_CLOEXEC,
+            0,
+            "L9: cancel pipe write end must have FD_CLOEXEC set"
+        );
+
+        let w_fl_flags = unsafe { libc::fcntl(write_fd.as_raw_fd(), libc::F_GETFL) };
+        assert!(w_fl_flags >= 0, "F_GETFL on cancel pipe write end failed");
+        assert_ne!(
+            w_fl_flags & libc::O_NONBLOCK,
+            0,
+            "L9: cancel pipe write end must have O_NONBLOCK set"
+        );
+
+        let r_fl_flags = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL) };
+        assert!(r_fl_flags >= 0, "F_GETFL on cancel pipe read end failed");
+        assert_eq!(
+            r_fl_flags & libc::O_NONBLOCK,
+            0,
+            "L9: cancel pipe read end should remain blocking (polled via libc::poll)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reader_wakes_drain_on_single_forwardable_notification_without_followup() {
+        // Regression test for reader_thread_loop Notification wake: a single Forwardable
+        // notification with NO later RPC response, blank line, overflow, or disconnect must wake
+        // drain_thread_loop and reach the sink within a bounded wait.
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("madc-notif-wake-{pid}.sock"));
+        let _ = std::fs::remove_file(&tmp);
+        let listener = UnixListener::bind(&tmp).unwrap();
+        let (send_notif_tx, send_notif_rx) = mpsc::sync_channel::<()>(1);
+        let (peer_done_tx, peer_done_rx) = mpsc::sync_channel::<()>(1);
+
+        let peer = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut w = s.try_clone().unwrap();
+            let mut r = BufReader::new(s);
+            let mut buf = Vec::new();
+            let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else {
+                panic!("expected initialize");
+            };
+            let v: Value = serde_json::from_str(&req).unwrap();
+            writeln!(
+                w,
+                "{}",
+                json!({
+                    "id": v["id"],
+                    "result": {
+                        "protocolVersion": "madc-m1/1",
+                        "serverInfo": { "name": "madc-engine", "version": "0.0.0" }
+                    }
+                })
+            )
+            .unwrap();
+            w.flush().unwrap();
+
+            // Wait until client has parked drain_thread_loop cleanly in Open, then send ONE
+            // Forwardable notification and NOTHING else (no response, no blank line, no EOF).
+            let _ = send_notif_rx.recv_timeout(Duration::from_secs(5));
+            writeln!(
+                w,
+                "{}",
+                json!({
+                    "method": "room/updated",
+                    "params": { "reason": "thread", "threadId": "thr_solo_wake" }
+                })
+            )
+            .unwrap();
+            w.flush().unwrap();
+
+            // Keep socket open until client verifies receipt at sink.
+            let _ = peer_done_rx.recv_timeout(Duration::from_secs(10));
+        });
+
+        let sink = Arc::new(TestSink::default());
+        let client = SocketClient::connect_existing_with_sink(
+            tmp.to_str().unwrap(),
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+        )
+        .unwrap();
+
+        // Deterministically park `drain_thread_loop` inside `cv.wait(guard)` before sending the
+        // solo notification (zero sleep): enqueue one warmup event, notify, wait for emit, then
+        // acquire+drop `owner`. Because `drain_step` emits while holding `owner` and returns
+        // `Some(false)` when `fifo` becomes empty, `owner` is not released until `cv.wait(guard)`.
+        {
+            let mut o = client.inner.owner.lock().unwrap();
+            let _ = o.enqueue_forwardable(
+                "room/updated".to_string(),
+                json!({ "reason": "thread", "threadId": "thr_warmup_park" }),
+            );
+            client.inner.drain_cv.notify_all();
+        }
+        let park_dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < park_dl
+            && !sink.engine_events.lock().unwrap().iter().any(|(_, v)| {
+                v["method"] == "room/updated" && v["params"]["threadId"] == "thr_warmup_park"
+            })
+        {
+            thread::yield_now();
+        }
+        assert!(
+            sink.engine_events.lock().unwrap().iter().any(|(_, v)| {
+                v["method"] == "room/updated" && v["params"]["threadId"] == "thr_warmup_park"
+            }),
+            "warmup event must drain so drain_thread_loop parks on cv.wait"
+        );
+        // Acquiring `owner` now proves `drain_thread_loop` has released it inside `cv.wait(guard)`.
+        drop(client.inner.owner.lock().unwrap());
+
+        // Trigger the single Forwardable notification and wait bounded for it to reach `sink`.
+        let _ = send_notif_tx.send(());
+        let wait_dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_dl
+            && !sink.engine_events.lock().unwrap().iter().any(|(_, v)| {
+                v["method"] == "room/updated" && v["params"]["threadId"] == "thr_solo_wake"
+            })
+        {
+            thread::yield_now();
+        }
+        let received = sink.engine_events.lock().unwrap().iter().any(|(_, v)| {
+            v["method"] == "room/updated" && v["params"]["threadId"] == "thr_solo_wake"
+        });
+        assert!(
+            received,
+            "single Forwardable notification must wake drain_thread_loop and reach sink without any later response, blank line, or disconnect"
+        );
+        assert!(
+            client.inner.owner.lock().unwrap().fifo.is_empty(),
+            "fifo must be drained after wake"
+        );
+
+        let _ = peer_done_tx.send(());
+        client.disconnect();
+        peer.join().unwrap();
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reader_wakes_drain_on_single_dropped_notification_without_followup() {
+        // L-N1: a single Unknown notification enqueues a `madc/events-dropped` notice via
+        // `record_drop_and_maybe_enqueue` (first drop due at once). The wake at
+        // `reader_thread_loop` (`term.is_none() && !o.fifo.is_empty()`) must deliver it to
+        // `sink.engine_events` within 2 s with NO later response, blank line, or disconnect.
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("madc-drop-wake-{pid}.sock"));
+        let _ = std::fs::remove_file(&tmp);
+        let listener = UnixListener::bind(&tmp).unwrap();
+        let (send_notif_tx, send_notif_rx) = mpsc::sync_channel::<()>(1);
+        let (peer_done_tx, peer_done_rx) = mpsc::sync_channel::<()>(1);
+
+        let peer = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut w = s.try_clone().unwrap();
+            let mut r = BufReader::new(s);
+            let mut buf = Vec::new();
+            let BoundedLine::Line(req) = read_bounded_line(&mut r, &mut buf) else {
+                panic!("expected initialize");
+            };
+            let v: Value = serde_json::from_str(&req).unwrap();
+            writeln!(
+                w,
+                "{}",
+                json!({
+                    "id": v["id"],
+                    "result": {
+                        "protocolVersion": "madc-m1/1",
+                        "serverInfo": { "name": "madc-engine", "version": "0.0.0" }
+                    }
+                })
+            )
+            .unwrap();
+            w.flush().unwrap();
+
+            // Wait until drain_thread_loop is parked, then send ONE unknown notification and NOTHING else.
+            let _ = send_notif_rx.recv_timeout(Duration::from_secs(5));
+            writeln!(
+                w,
+                "{}",
+                json!({
+                    "method": "unknown/solo_drop",
+                    "params": {}
+                })
+            )
+            .unwrap();
+            w.flush().unwrap();
+
+            let _ = peer_done_rx.recv_timeout(Duration::from_secs(10));
+        });
+
+        let sink = Arc::new(TestSink::default());
+        let client = SocketClient::connect_existing_with_sink(
+            tmp.to_str().unwrap(),
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+        )
+        .unwrap();
+
+        // Deterministically park `drain_thread_loop` inside `cv.wait(guard)` (zero sleep).
+        {
+            let mut o = client.inner.owner.lock().unwrap();
+            let _ = o.enqueue_forwardable(
+                "room/updated".to_string(),
+                json!({ "reason": "thread", "threadId": "thr_warmup_drop_park" }),
+            );
+            client.inner.drain_cv.notify_all();
+        }
+        let park_dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < park_dl
+            && !sink.engine_events.lock().unwrap().iter().any(|(_, v)| {
+                v["method"] == "room/updated" && v["params"]["threadId"] == "thr_warmup_drop_park"
+            })
+        {
+            thread::yield_now();
+        }
+        assert!(
+            sink.engine_events.lock().unwrap().iter().any(|(_, v)| {
+                v["method"] == "room/updated" && v["params"]["threadId"] == "thr_warmup_drop_park"
+            }),
+            "warmup event must drain so drain_thread_loop parks on cv.wait"
+        );
+        drop(client.inner.owner.lock().unwrap());
+
+        // Send exactly one unknown notification and verify `madc/events-dropped` reaches sink within 2 s.
+        let _ = send_notif_tx.send(());
+        let wait_dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_dl
+            && !sink.engine_events.lock().unwrap().iter().any(|(_, v)| {
+                v["method"] == "madc/events-dropped"
+                    && v["params"]["count"] == 1
+                    && v["params"]["reason"] == "unknown-notification"
+            })
+        {
+            thread::yield_now();
+        }
+        let received = sink.engine_events.lock().unwrap().iter().any(|(_, v)| {
+            v["method"] == "madc/events-dropped"
+                && v["params"]["count"] == 1
+                && v["params"]["reason"] == "unknown-notification"
+        });
+        assert!(
+            received,
+            "L-N1: single Unknown notification must wake drain_thread_loop and deliver madc/events-dropped {{count:1, reason:\"unknown-notification\"}} within 2 s"
+        );
+        assert!(
+            client.inner.owner.lock().unwrap().fifo.is_empty(),
+            "L-N1: fifo must be drained after drop-notice wake"
+        );
+
+        let _ = peer_done_tx.send(());
+        client.disconnect();
+        peer.join().unwrap();
+        let _ = std::fs::remove_file(&tmp);
     }
 }
