@@ -25,7 +25,12 @@ import type { CliIO } from "../io.ts";
 import { RecordingOut, VirtualTty } from "../testing/virtual-tty.ts";
 import { type AppOptions, type KeyValue, WitnessApp } from "./app.ts";
 import type { BannerData } from "./frames.ts";
-import { type GitSnapshotHandle, readGitSnapshot, startGitSnapshot } from "./git-snapshot.ts";
+import {
+  type GitSnapshotHandle,
+  panelGitEnv,
+  readGitSnapshot,
+  startGitSnapshot,
+} from "./git-snapshot.ts";
 import { runWitnessApp } from "./launch.ts";
 import { glyphsFor } from "./style.ts";
 import { type GitSnapshot, gitPanelRows } from "./tokyo.ts";
@@ -1221,9 +1226,13 @@ exit 0`,
       const nonRepo = join(dir, "non-repo");
       mkdirSync(realRepo, { recursive: true });
       mkdirSync(nonRepo, { recursive: true });
-      execFileSync("git", ["init", "-q", "-b", "main"], { cwd: realRepo });
-      execFileSync("git", ["config", "user.email", "t@example.test"], { cwd: realRepo });
-      execFileSync("git", ["config", "user.name", "Test"], { cwd: realRepo });
+      const cleanGitEnv = panelGitEnv();
+      execFileSync("git", ["init", "-q", "-b", "main"], { cwd: realRepo, env: cleanGitEnv });
+      execFileSync("git", ["config", "user.email", "t@example.test"], {
+        cwd: realRepo,
+        env: cleanGitEnv,
+      });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: realRepo, env: cleanGitEnv });
       // Zero commits in real repo
       const zeroCommitSnap = await readGitSnapshot(realRepo);
       assert.equal(zeroCommitSnap.kind, "repo");
@@ -1233,8 +1242,8 @@ exit 0`,
 
       // One commit + detached HEAD
       writeFileSync(join(realRepo, "a.txt"), "hi\n", "utf8");
-      execFileSync("git", ["add", "a.txt"], { cwd: realRepo });
-      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: realRepo });
+      execFileSync("git", ["add", "a.txt"], { cwd: realRepo, env: cleanGitEnv });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: realRepo, env: cleanGitEnv });
       const oneCommitSnap = await readGitSnapshot(realRepo);
       assert.equal(oneCommitSnap.kind, "repo");
       assert.equal(oneCommitSnap.branch, "main");
@@ -1245,8 +1254,12 @@ exit 0`,
       const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
         cwd: realRepo,
         encoding: "utf8",
+        env: cleanGitEnv,
       }).trim();
-      execFileSync("git", ["checkout", "-q", "--detach", headSha], { cwd: realRepo });
+      execFileSync("git", ["checkout", "-q", "--detach", headSha], {
+        cwd: realRepo,
+        env: cleanGitEnv,
+      });
       const detachedSnap = await readGitSnapshot(realRepo);
       assert.equal(detachedSnap.kind, "repo");
       assert.equal(detachedSnap.branch, "HEAD");
