@@ -32,12 +32,23 @@ import {
   renderHelp,
   summarizeDoctor,
 } from "./frames.ts";
+import {
+  type GitSnapshotHandle,
+  type GitSnapshotReader,
+  startGitSnapshot,
+} from "./git-snapshot.ts";
 import { receiptPlain } from "./receipt.ts";
 import { sanitizeItem, sanitizeText, stripControls } from "./sanitize.ts";
-import { type ChainVerify, type SessionCode, type TurnRecord, worstExit } from "./state.ts";
+import {
+  type ChainVerify,
+  type SessionCode,
+  type StopCause,
+  type TurnRecord,
+  worstExit,
+} from "./state.ts";
 import { type Glyphs, glyphsFor, type Role, Style } from "./style.ts";
 import { asciiForced, colorDepth } from "./tiers.ts";
-import { doctorCommandStarts, readGitPanel, renderTokyoFrame } from "./tokyo.ts";
+import { doctorCommandStarts, type GitSnapshot, renderTokyoFrame } from "./tokyo.ts";
 import {
   runVerifyBounded,
   VERIFY_DEADLINE_MS,
@@ -158,6 +169,7 @@ export type AppOptions = {
   /** Test seams. */
   readonly now?: () => number;
   readonly verify?: (req: VerifyRequest) => Promise<VerifyOutcome>;
+  readonly gitSnapshot?: GitSnapshotReader;
   readonly onExit?: (code: number) => void;
   readonly onSighup?: () => void;
   /**
@@ -183,6 +195,7 @@ export class WitnessApp {
   readonly #turnIdleMs: number;
   readonly #now: () => number;
   readonly #verify: (req: VerifyRequest) => Promise<VerifyOutcome>;
+  readonly #gitReader: GitSnapshotReader;
   readonly #onExit: (code: number) => void;
   readonly #onSighup: () => void;
   readonly #onFinalVerifySignal: ((signal: "SIGINT" | "SIGTERM" | "SIGHUP") => void) | null;
@@ -219,8 +232,16 @@ export class WitnessApp {
   uiNote: string | null = null;
   doctor: DoctorSummary;
   #client: EngineClient | null = null;
+  #stoppingClient: EngineClient | null = null;
   #currentTurn: TurnRecord | null = null;
   #quit: QuitPlan | null = null;
+  #gitSnapshot: GitSnapshot = { kind: "not-repo" };
+  #gitGen = 0;
+  #gitTurnEpoch = 0;
+  #gitHandle: GitSnapshotHandle | null = null;
+  #gitPrevChildExit: Promise<void> | null = null;
+  #turnEndRefreshed = new WeakSet<TurnRecord>();
+  #startupRefreshInFlight = false;
   #interruptPending = false;
   #firstPromptSent = false;
   #firstPrompt: string | null;
@@ -244,6 +265,7 @@ export class WitnessApp {
     this.#now = opts.now ?? Date.now;
     this.#verify =
       opts.verify ?? ((req) => runVerifyBounded({ ...req, deadlineMs: VERIFY_DEADLINE_MS }));
+    this.#gitReader = opts.gitSnapshot ?? startGitSnapshot;
     this.#onExit = opts.onExit ?? (() => {});
     this.#onSighup = opts.onSighup ?? (() => {});
     this.#onFinalVerifySignal = opts.onFinalVerifySignal ?? null;
@@ -302,6 +324,13 @@ export class WitnessApp {
         parts: [{ text: `${this.#g.cross} error ${sc.code} ${sc.message}`, role: "err" }],
       });
     }
+    if (this.seatError !== null) {
+      const code = this.seatError.code === null ? "" : ` ${this.seatError.code}`;
+      notes.push({
+        col: 2,
+        parts: [{ text: `${this.#g.cross} error${code} ${this.seatError.message}`, role: "err" }],
+      });
+    }
     const last = this.turns[this.turns.length - 1];
     const turnSeconds =
       this.phase === "turn" && this.#streamSeconds !== null
@@ -328,7 +357,7 @@ export class WitnessApp {
       startup,
       turns: this.turns,
       verifying: this.phase === "verifying",
-      git: readGitPanel(this.#banner.cwd, this.#now()),
+      git: this.#gitSnapshot,
       status: {
         seatId: this.#banner.seatId,
         phase: this.phase,
@@ -337,6 +366,7 @@ export class WitnessApp {
         totalSeconds: this.#elapsedSample,
         requestedModel: this.#banner.requested,
         servedModel: this.served?.servedModel ?? null,
+        seatError: this.seatError !== null,
       },
       composer: this.input,
       composerRole: "fg",
@@ -346,6 +376,7 @@ export class WitnessApp {
   }
 
   paint(): void {
+    if (this.#startupRefreshInFlight) return;
     const frame = this.#frame();
     const height = Math.max(this.#tty.rows(), 10);
     // Bottom-anchored viewport: a frame taller than the screen keeps its LAST `height` lines —
@@ -432,11 +463,90 @@ export class WitnessApp {
     }).code;
   }
 
+  // ------------------------------------------------------------------ git snapshot (D-502, D-506)
+  #cancelGitRefresh(): void {
+    this.#gitGen += 1;
+    const prev = this.#gitHandle;
+    this.#gitHandle = null;
+    if (prev !== null) {
+      prev.cancel();
+      if (prev.settledChild !== undefined) {
+        this.#gitPrevChildExit = prev.settledChild.catch(() => undefined);
+      }
+    }
+  }
+
+  async #refreshGitSnapshot(isStartup: boolean): Promise<void> {
+    this.#cancelGitRefresh();
+    const gen = this.#gitGen;
+    const turnEpoch = this.#gitTurnEpoch;
+    // Wait for any killed direct git child from a cancelled prior refresh to exit so two git
+    // children are never alive at once (§4.4, T6). Avoid an extra microtask hop when no prior
+    // child is pending so the refresh begins strictly at the call site (§2.4 step 9).
+    const prevWait = this.#gitPrevChildExit;
+    if (prevWait !== null) {
+      await prevWait;
+      if (this.#gitPrevChildExit === prevWait) this.#gitPrevChildExit = null;
+    }
+    if (gen !== this.#gitGen || turnEpoch !== this.#gitTurnEpoch || this.#quit !== null) return;
+    const handle = this.#gitReader(this.#banner.cwd);
+    this.#gitHandle = handle;
+    let snap: GitSnapshot | null = null;
+    try {
+      snap = await handle.promise;
+    } catch {
+      snap = null;
+    }
+    if (this.#gitHandle === handle) {
+      this.#gitHandle = null;
+      if (handle.settledChild !== undefined) {
+        this.#gitPrevChildExit = handle.settledChild.catch(() => undefined);
+      }
+    }
+    if (
+      snap === null ||
+      gen !== this.#gitGen ||
+      turnEpoch !== this.#gitTurnEpoch ||
+      this.#quit !== null
+    ) {
+      return;
+    }
+    this.#gitSnapshot = snap;
+    if (!isStartup) {
+      this.paint();
+    }
+  }
+
+  /** True once a quit flow has started (used by launch.ts to skip post-start doctor/first prompt). */
+  get quitting(): boolean {
+    return this.#quit !== null;
+  }
+
+  #refreshGitAtTurnEnd(turn: TurnRecord): void {
+    if (this.#turnEndRefreshed.has(turn)) return;
+    this.#turnEndRefreshed.add(turn);
+    void this.#refreshGitSnapshot(false);
+  }
+
+  /** Test helper (T6): trigger one git refresh directly through the same serialised path. */
+  triggerGitRefreshForTest(): Promise<void> {
+    return this.#refreshGitSnapshot(false);
+  }
+
   // ------------------------------------------------------------------ lifecycle
   async start(): Promise<void> {
     this.#tty.write("\u001b[?1049h\u001b[H\u001b[2J\u001b[?25l");
     this.#tty.setRawMode(true);
     this.bannerExpanded = this.#tty.rows() >= BANNER_MIN_ROWS;
+    // §2.3 step 4 (Iris I-5): await the startup git snapshot before the first paint and before
+    // start() resolves; paint() writes nothing while the startup refresh is in flight.
+    this.#startupRefreshInFlight = true;
+    try {
+      await this.#refreshGitSnapshot(true);
+    } finally {
+      this.#startupRefreshInFlight = false;
+    }
+    if (this.#quit !== null) return;
     this.#tick = setInterval(() => {
       if (this.#quit !== null) return;
       const current = this.#currentTurn;
@@ -535,6 +645,7 @@ export class WitnessApp {
    * and when a launch row FAILED, only after the Enter acknowledgement (§5.1: the supplied
    * prompt must not silently bypass the FAIL gate the interactive path enforces). */
   async onFirstPrompt(): Promise<void> {
+    if (this.#quit !== null) return;
     if (this.#firstPromptSent || this.#firstPrompt === null) return;
     if (this.#doctorRunning) return; // the doctor is still streaming: launch.ts re-calls on finish
     if (this.doctor.failAtLaunch && this.phase === "launching") {
@@ -689,26 +800,33 @@ export class WitnessApp {
   }
 
   async #restartEngine(): Promise<void> {
-    // §5.8 "engine stopped": Enter restarts the engine with a new thread — the DEAD client is
-    // closed and dropped so the next send spawns a fresh engine (a stale client would reject
-    // every request with EngineExitedError).
+    // §5.8 "engine stopped": Enter restarts the engine with a new thread — the DEAD client (and
+    // any in-flight stopping client from D-760 / D-763) is closed and dropped so the next send
+    // spawns a fresh engine (a stale client would reject every request with EngineExitedError).
     const dead = this.#client;
     this.#client = null;
     if (dead !== null) await dead.close(KILL_AFTER_MS).catch(() => null);
+    const stopping = this.#stoppingClient;
+    if (stopping !== null) {
+      await stopping.close(KILL_AFTER_MS).catch(() => null);
+      if (this.#stoppingClient === stopping) this.#stoppingClient = null;
+    }
     this.#currentTurn = null;
     this.turns = [];
     this.threadId = null;
     this.sessionPath = null;
     this.lastVerify = null;
-    // The interrupt-stop state is left behind with its engine; a fresh engine's turns must
+    // The in-turn stop state is left behind with its engine; a fresh engine's turns must
     // settle by their own outcome again.
-    this.#engineStoppedAfterInterrupt = false;
+    this.#engineStoppedInTurn = false;
     this.phase = "idle";
     this.paint();
   }
 
   // ------------------------------------------------------------------ engine + turns
   async #send(prompt: string): Promise<void> {
+    if (this.#quit !== null) return;
+    this.seatError = null;
     this.input = "";
     if (this.#client === null) {
       this.#client = spawnEngine({
@@ -723,7 +841,15 @@ export class WitnessApp {
       };
       c.exited.then((code) => {
         if (this.#client === c && this.#currentTurn?.status === "running" && this.#quit === null) {
+          const turn = this.#currentTurn;
+          const midTurn = turn.realTurnId !== undefined;
           this.#engineGone(`engine exited (code ${String(code)})`);
+          // After turn/start answered, `done` stays unsettled after cancelWaiters(), so #send will
+          // not reach step 9; #engineGone just painted the verdict line, so trigger the single
+          // turn-end git refresh here (D-756 §2.4).
+          if (midTurn) {
+            this.#refreshGitAtTurnEnd(turn);
+          }
         }
       });
       c.exited.catch(() => undefined);
@@ -781,6 +907,7 @@ export class WitnessApp {
       verify: null,
       unverified: null,
       revoked: false,
+      stopCause: null,
       startTime: this.#now(),
       endTime: null,
       userText: sanitizeText(prompt),
@@ -789,6 +916,10 @@ export class WitnessApp {
     this.#currentTurn = turn;
     this.turns = [...this.turns, turn];
     this.phase = "turn";
+    // §4.4 cancel point (D-502): cancel any in-flight turn-end git refresh synchronously (SIGKILL)
+    // before #runTurn / turn/start so git never runs mid-stream and a stale result cannot land.
+    this.#gitTurnEpoch += 1;
+    this.#cancelGitRefresh();
     this.#streamSeconds = 0;
     // §5.1 collapse rule: the banner collapses to the header on the first turn/start (sent).
     if (this.turns.length === 1) this.bannerExpanded = false;
@@ -825,18 +956,21 @@ export class WitnessApp {
     }
     // A failed verify puts the app into a terminal chain state; only a clean verify returns to
     // idle (§5.8: input disabled until /new). applyVerify may have widened the phase beyond the
-    // flow-narrowed "verifying", so the widened union is asserted here. An unanswered-interrupt
-    // stop stays in engine-stopped (Enter restarts) unless the verify widened it further.
+    // flow-narrowed "verifying", so the widened union is asserted here. An in-turn engine stop
+    // (unanswered interrupt, D-760 violation, D-763 answered idle timeout) stays in engine-stopped
+    // (Enter restarts) unless the verify widened it further.
     const phaseNow = this.phase as AppStateView["phase"];
     if (phaseNow === "chain-failed" || phaseNow === "torn-tail") {
       // the chain-failure state stands
-    } else if (this.#engineStoppedAfterInterrupt) {
+    } else if (this.#engineStoppedInTurn) {
       this.phase = "engine-stopped";
     } else {
       this.phase = "idle";
     }
     this.#streamSeconds = null;
     this.paint();
+    // §2.4 step 9 (D-502): start the turn-end git refresh after the verdict line is painted.
+    this.#refreshGitAtTurnEnd(turn);
   }
 
   #classifyItemErrorCode(turn: TurnRecord): number {
@@ -979,7 +1113,7 @@ export class WitnessApp {
       // Exactly ONE sessionCodes entry per failure: the engine class records its own inside
       // #engineGone, so this branch must not push a second.
       this.sessionCodes = [...this.sessionCodes, { code: cls.exit, reason: message }];
-      this.seatError = `${cls.label} error${cls.code === null ? "" : ` ${cls.code}`}: ${message}`;
+      this.seatError = { code: cls.code, message };
       this.phase = "idle"; // the next send retries thread/start on the same engine
     } else if (cls.exit === EXIT.session) {
       this.sessionCodes = [...this.sessionCodes, { code: cls.exit, reason: message }];
@@ -992,7 +1126,27 @@ export class WitnessApp {
   }
 
   sessionStartError: { code: number; message: string } | null = null;
-  seatError: string | null = null;
+  seatError: { code: number | null; message: string } | null = null;
+
+  #setStopCause(turn: TurnRecord, cause: StopCause): void {
+    // §3.0: first writer wins; never cleared or overwritten for that turn.
+    if ((turn.stopCause ?? null) === null) {
+      turn.stopCause = cause;
+    }
+  }
+
+  /** D-760 (§3.5): bounded engine stop on a protocol violation inside `#runTurn`. */
+  async #stopEngineForViolation(turn: TurnRecord, message: string): Promise<void> {
+    this.#setStopCause(turn, { kind: "violation", message });
+    const c = this.#client;
+    this.#client = null;
+    this.#stoppingClient = c;
+    await c?.close(KILL_AFTER_MS).catch(() => null);
+    if (this.#stoppingClient === c) this.#stoppingClient = null;
+    this.#engineStoppedInTurn = true;
+    this.phase = "engine-stopped";
+    this.#streamSeconds = null;
+  }
 
   #errorMessage(err: unknown): string {
     return err instanceof Error ? err.message : String(err);
@@ -1051,6 +1205,9 @@ export class WitnessApp {
         },
       ];
       turn.unverified = `timeout: no engine message for ${deadline} ms`;
+      if (turn.status === "running") {
+        this.#setStopCause(turn, { kind: "idle-timeout", ms: deadline });
+      }
       softInterrupt?.();
     };
     let result: "completed" | "failed" | "interrupted" | "timeout" | "violation" | "engine-gone" =
@@ -1244,6 +1401,7 @@ export class WitnessApp {
       if (err instanceof EngineProtocolError) {
         this.sessionCodes = [...this.sessionCodes, { code: EXIT.engine, reason: err.message }];
         turn.unverified = err.message;
+        await this.#stopEngineForViolation(turn, err.message);
         return "violation";
       }
       if (err instanceof EngineExitedError) {
@@ -1264,10 +1422,9 @@ export class WitnessApp {
         turn.exitCode = this.#classifyItemErrorCode(turn);
         return "failed";
       }
-      this.sessionCodes = [
-        ...this.sessionCodes,
-        { code: EXIT.engine, reason: this.#errorMessage(err) },
-      ];
+      const msg = this.#errorMessage(err);
+      this.sessionCodes = [...this.sessionCodes, { code: EXIT.engine, reason: msg }];
+      await this.#stopEngineForViolation(turn, msg);
       return "violation";
     }
   }
@@ -1307,17 +1464,32 @@ export class WitnessApp {
       // Class 3 and the timeout reason are preserved; the post-turn verify still runs
       // after the exit (the caller narrows to verifying once this returns).
       client.cancelWaiters();
+      if (turn.status === "running") {
+        this.#setStopCause(turn, { kind: "interrupt-unanswered" });
+      }
       this.sessionCodes = [
         ...this.sessionCodes,
         { code: EXIT.engine, reason: "interrupt not answered in 2 s · engine stopped" },
       ];
       turn.status = "unknown";
       turn.unverified = "interrupt not answered in 2 s · engine stopped";
-      this.#engineStoppedAfterInterrupt = true;
+      this.#engineStoppedInTurn = true;
       await client.close(KILL_AFTER_MS).catch(() => null);
       this.phase = "engine-stopped";
       this.#streamSeconds = null;
       return "timeout";
+    }
+    if (turn.stopCause?.kind === "idle-timeout") {
+      // D-763 (§3.7): exact seven-step order (detach before close while turn.status is still
+      // running, then close(KILL_AFTER_MS), then engine-stopped, then kept writes below).
+      const c = this.#client;
+      this.#client = null;
+      this.#stoppingClient = c;
+      await c?.close(KILL_AFTER_MS).catch(() => null);
+      if (this.#stoppingClient === c) this.#stoppingClient = null;
+      this.#engineStoppedInTurn = true;
+      this.phase = "engine-stopped";
+      this.#streamSeconds = null;
     }
     turn.status = "interrupted";
     turn.inAppInterrupted = true;
@@ -1326,7 +1498,7 @@ export class WitnessApp {
   }
 
   #interruptTurn: (() => void) | null = null;
-  #engineStoppedAfterInterrupt = false;
+  #engineStoppedInTurn = false;
   /** True when a supplied first prompt is held pending the launch-FAIL acknowledgement. */
   #firstPromptHeld = false;
 
@@ -1416,11 +1588,19 @@ export class WitnessApp {
     const client = this.#client;
     if (client !== null) {
       this.#client = null;
-      if (this.#currentTurn?.status === "running" || this.#engineStoppedAfterInterrupt) {
+      if (this.#currentTurn?.status === "running" || this.#engineStoppedInTurn) {
         await client.close(KILL_AFTER_MS).catch(() => null);
       } else {
         await client.close(CLOSE_TIMEOUT_MS).catch(() => null);
       }
+    }
+    const sc = this.#stoppingClient;
+    if (sc !== null) {
+      // §3.5 / §4.8 (M60, M98): same shape as app:1420 and §3.7 step 2 (never await sc.exited
+      // directly) so equal hop counts guarantee #runTurn finishes its kept writes before #finish
+      // reads the turn for the exit receipt.
+      await sc.close(KILL_AFTER_MS).catch(() => null);
+      if (this.#stoppingClient === sc) this.#stoppingClient = null;
     }
     // R-g: one final verify after the engine exits, bounded (O-1) — except when there is no
     // thread (R-g) or a signal arrives during the verify (O-2, below).
@@ -1547,6 +1727,12 @@ export class WitnessApp {
       clearInterval(this.#tick);
       this.#tick = null;
     }
+    this.#cancelGitRefresh();
+    const prevWait = this.#gitPrevChildExit;
+    if (prevWait !== null) {
+      await prevWait;
+      if (this.#gitPrevChildExit === prevWait) this.#gitPrevChildExit = null;
+    }
     const c = this.#client;
     this.#client = null;
     if (c !== null) {
@@ -1557,6 +1743,14 @@ export class WitnessApp {
       c.child.stdout?.destroy();
       c.child.stderr?.destroy();
     }
+    const sc = this.#stoppingClient;
+    if (sc !== null) {
+      await sc.close(KILL_AFTER_MS).catch(() => null);
+      if (this.#stoppingClient === sc) this.#stoppingClient = null;
+      sc.child.stdin?.destroy();
+      sc.child.stdout?.destroy();
+      sc.child.stderr?.destroy();
+    }
   }
 
   #restore(): void {
@@ -1564,6 +1758,7 @@ export class WitnessApp {
       clearInterval(this.#tick);
       this.#tick = null;
     }
+    this.#cancelGitRefresh();
     this.#tty.write("\u001b[?25h\u001b[?1049l");
     this.#tty.setRawMode(false);
   }

@@ -5,8 +5,8 @@
  * Green and ✓ are painted only for a verified chain line. A failed turn gets
  * the red line and no green. Open §12 items are not given new copy here.
  */
-import { execFileSync } from "node:child_process";
 import type { ServedModel } from "./receipt.ts";
+import { sanitizeText } from "./sanitize.ts";
 import type { TurnRecord } from "./state.ts";
 import {
   type Glyphs,
@@ -19,6 +19,8 @@ import {
 
 export type GitSnapshot =
   | { readonly kind: "not-repo" }
+  | { readonly kind: "git-missing" }
+  | { readonly kind: "git-timeout" }
   | {
       readonly kind: "repo";
       readonly branch: string;
@@ -34,96 +36,13 @@ export function displayCwd(cwd: string, home: string): string {
   return cwd;
 }
 
-const GIT_CACHE: { cwd: string; at: number; snap: GitSnapshot } = {
-  cwd: "",
-  at: 0,
-  snap: { kind: "not-repo" },
-};
-
 /**
- * Git variables that retarget `git` at another repository or config scope than `cwd`. Inherited
- * values must not decide whether `cwd` looks like a repo: git EXPORTS `GIT_DIR` (and
- * `GIT_PREFIX`) to a hook, so a panel read started from inside a hook — the pre-push hook runs
- * the test suite — would report an unrelated directory as inside a work tree. Same list and
- * rationale as the engine's `GIT_REPO_OVERRIDE_KEYS` (`packages/engine/src/policy/identity.ts`),
- * duplicated here because the CLI may not import engine internals (§8.5 import rule).
+ * Remove one anchored, case-sensitive leading `protocol violation: ` prefix (SPEC:528, D-766).
+ * Leaves causes without the prefix, inner occurrences, and second occurrences untouched.
  */
-const GIT_REPO_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_COMMON_DIR",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_INDEX_FILE",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  "GIT_NAMESPACE",
-  "GIT_CEILING_DIRECTORIES",
-  "GIT_CONFIG",
-  "GIT_CONFIG_GLOBAL",
-  "GIT_CONFIG_SYSTEM",
-  "GIT_CONFIG_NOSYSTEM",
-]);
-
-/** The child environment for a panel read: the ambient environment minus every repo override. */
-function panelGitEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
-  for (const key of Object.keys(env)) {
-    if (GIT_REPO_OVERRIDE_KEYS.has(key) || key.startsWith("GIT_CONFIG_")) delete env[key];
-  }
-  return env;
-}
-
-function gitOut(cwd: string, args: readonly string[]): string | null {
-  try {
-    return execFileSync("git", args, {
-      cwd,
-      encoding: "utf8",
-      timeout: 1500,
-      stdio: ["ignore", "pipe", "ignore"],
-      env: panelGitEnv(),
-    }).trim();
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Read the panel by running git in `cwd`. Calls inside one 200 ms window share
- * a result so a paint burst does not spawn git more than once. That window is
- * the existing elapsed-time tick, not a Founder answer to Q1.
- */
-export function readGitPanel(cwd: string, now = Date.now()): GitSnapshot {
-  if (GIT_CACHE.cwd === cwd && now - GIT_CACHE.at < 200) return GIT_CACHE.snap;
-  const snap = readGitPanelNow(cwd);
-  GIT_CACHE.cwd = cwd;
-  GIT_CACHE.at = now;
-  GIT_CACHE.snap = snap;
-  return snap;
-}
-
-/** Uncached read, for tests. */
-export function readGitPanelNow(cwd: string): GitSnapshot {
-  const inside = gitOut(cwd, ["rev-parse", "--is-inside-work-tree"]);
-  if (inside !== "true") return { kind: "not-repo" };
-  const branch = gitOut(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]) ?? "";
-  const log = gitOut(cwd, ["log", "-2", "--abbrev=6", "--format=%h"]);
-  const hashes = (log ?? "")
-    .split("\n")
-    .map((s) => s.trim())
-    .filter((s) => s !== "")
-    .slice(0, 2);
-  const ab = gitOut(cwd, ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]);
-  let ahead: number | null = null;
-  let behind: number | null = null;
-  if (ab !== null) {
-    const parts = ab.split(/\s+/);
-    const a = Number(parts[0]);
-    const b = Number(parts[1]);
-    if (Number.isFinite(a) && Number.isFinite(b)) {
-      ahead = a;
-      behind = b;
-    }
-  }
-  return { kind: "repo", branch, hashes, ahead, behind };
+export function stripViolationPrefix(message: string): string {
+  const prefix = "protocol violation: ";
+  return message.startsWith(prefix) ? message.slice(prefix.length) : message;
 }
 
 /** `/doctor` starts only when the composer begins with `/` (not after a trim). */
@@ -217,9 +136,15 @@ export function gitPanelRows(snap: GitSnapshot, g: Glyphs): { text: string; role
   // Title word sits inside the top rule. Colour the word accent, the rule border.
   const titleAt = top.indexOf("git");
   pushPlain(top, [{ at: titleAt, len: 3, role: "accent" }]);
-  if (snap.kind === "not-repo") {
-    // Decided sentence, wrapped to the 12-column content width. Not a Q2 edge case.
-    const phrase = ["the folder", "isn't a", "repo", "", ""];
+  if (snap.kind === "not-repo" || snap.kind === "git-missing" || snap.kind === "git-timeout") {
+    // Decided sentence (not-repo) and Iris I-6 / I-11 (SPEC:513-514, SPEC:526), wrapped at spaces
+    // in the 12-column content area with muted (`dim`) role and blank rows to panel height.
+    const phrase =
+      snap.kind === "not-repo"
+        ? ["the folder", "isn't a", "repo", "", ""]
+        : snap.kind === "git-missing"
+          ? ["git not", "available", "", "", ""]
+          : ["git timed", "out", "", "", ""];
     for (const line of phrase) {
       pushPlain(boxRow(line, g), [{ at: 2, len: line.length, role: "dim" }]);
     }
@@ -379,47 +304,111 @@ function toolArgument(argument: string): string {
 export type VerdictPaint = { readonly text: string; readonly role: "ok" | "err" | "warn" };
 
 /**
- * One verdict line for a settled turn. Green only when the verify passed, the
- * last turn.end named this turn, and the turn is not a failure. A failed turn
- * returns only red. Revoked turns keep the red text already stored on them
- * (Q4's redraw was not redesigned). Interrupted glyph is Q10: no line.
+ * One verdict line for a settled turn (D-503, D-508, D-756 §3.1, SPEC §6.2, §13, §13.1).
+ * Green only when the verify passed, the last turn.end named this turn, and the turn is not a
+ * failure. A failed turn returns only red. Revoked turns keep the red text already stored on them
+ * (Q4's redraw was not redesigned).
  */
 export function verdictOf(turn: TurnRecord, g: Glyphs, verifying: boolean): VerdictPaint | null {
+  // Row 1: revoked
   if (turn.revoked) {
     const stored = turn.unverified ?? "chain FAILED";
     return { text: `${g.cross} ${stored}`, role: "err" };
   }
-  if (turn.status === "running") return null;
-  if (turn.status === "unknown") {
-    const why = turn.unverified ?? "engine exited · turn not recorded as ended";
-    return { text: `${g.cross} ${why}`, role: "err" };
+  // Row 2: status === "running" and the turn has not ended
+  if (turn.status === "running" && turn.endTime === null) return null;
+  // Row E: turn.stopCause !== null (sub-rows E1–E6, first match wins)
+  const cause = turn.stopCause ?? null;
+  if (cause !== null) {
+    // E1
+    if (turn.verify?.kind === "failed" && turn.verify.failureKind === "torn-tail") {
+      return {
+        text: `${g.warn} torn tail at line ${turn.verify.line}: crash residue, not tamper`,
+        role: "warn",
+      };
+    }
+    // E2
+    if (turn.verify?.kind === "failed") {
+      return {
+        text: `${g.cross} chain FAILED line ${turn.verify.line}: ${turn.verify.reason}`,
+        role: "err",
+      };
+    }
+    // E3
+    if (cause.kind === "idle-timeout") {
+      return {
+        text: `${g.cross} timeout: no engine message for ${cause.ms} ms`,
+        role: "err",
+      };
+    }
+    // E4
+    if (cause.kind === "interrupt-unanswered") {
+      return {
+        text: `${g.cross} interrupt not answered in 2 s · engine stopped`,
+        role: "err",
+      };
+    }
+    // E5: violation after the chain recorded this turn's end (Iris I-9, SPEC:516, SPEC:528, D-766)
+    if (turn.verify?.kind === "verified" && turn.unverified === null) {
+      const msg = sanitizeText(stripViolationPrefix(cause.message));
+      return {
+        text: `${g.cross} protocol violation after the turn ended: ${msg}`,
+        role: "err",
+      };
+    }
+    // E6: violation otherwise (SPEC:298 / SPEC:294)
+    return {
+      text: `${g.cross} engine exited · turn not recorded as ended`,
+      role: "err",
+    };
   }
+  // Row 3: engine gone (Iris I-4 settled: exact SPEC:294 line, not the stored cause)
+  if (turn.status === "unknown") {
+    return { text: `${g.cross} engine exited · turn not recorded as ended`, role: "err" };
+  }
+  // Row 4: verify failed, torn tail
   if (turn.verify?.kind === "failed" && turn.verify.failureKind === "torn-tail") {
     return {
       text: `${g.warn} torn tail at line ${turn.verify.line}: crash residue, not tamper`,
       role: "warn",
     };
   }
+  // Row 5: verify failed (integrity)
   if (turn.verify?.kind === "failed") {
     return {
       text: `${g.cross} chain FAILED line ${turn.verify.line}: ${turn.verify.reason}`,
       role: "err",
     };
   }
+  // Rows 6 & 7: failed turn or error item (Iris I-1 settled: `✗ error` when no error item)
   const errorItem = turn.items.find((i) => i.kind === "error");
   if (turn.status === "failed" || errorItem !== undefined) {
     if (errorItem !== undefined && errorItem.kind === "error") {
       const code = errorItem.code === undefined ? "" : ` ${errorItem.code}`;
       return { text: `${g.cross} error${code} ${errorItem.message}`, role: "err" };
     }
-    return { text: `${g.cross} chain FAILED`, role: "err" };
+    return { text: `${g.cross} error`, role: "err" };
   }
+  // Row 8: verifying
   if (turn.verify === null && verifying) {
     return { text: `${g.warn} seq ? · UNVERIFIED yet`, role: "warn" };
   }
-  if (turn.verify?.kind === "interrupted") {
-    return { text: `${g.warn} UNVERIFIED: verify interrupted`, role: "warn" };
+  // Row 9a: answered interrupt whose per-turn verify hit 30000 ms bound (Iris I-3, SPEC:510)
+  if (turn.status === "interrupted" && turn.verify?.kind === "interrupted") {
+    return {
+      text: `${g.warn} interrupted · UNVERIFIED: verify did not finish in 30000 ms`,
+      role: "warn",
+    };
   }
+  // Row 9: answered interrupt (D-503)
+  if (turn.status === "interrupted") {
+    return { text: `${g.warn} interrupted`, role: "warn" };
+  }
+  // Row 10: per-turn verify hit 30000 ms bound (Iris I-7, SPEC:292, SPEC:530)
+  if (turn.verify?.kind === "interrupted") {
+    return { text: `${g.warn} UNVERIFIED: verify did not finish in 30000 ms`, role: "warn" };
+  }
+  // Row 11: verified, clean, completed
   if (turn.verify?.kind === "verified" && turn.unverified === null && turn.status === "completed") {
     const head = turn.verify.headHash.slice(0, 12);
     return {
@@ -427,6 +416,7 @@ export function verdictOf(turn: TurnRecord, g: Glyphs, verifying: boolean): Verd
       role: "ok",
     };
   }
+  // Row 12: verified, unverified reason set
   if (turn.verify?.kind === "verified" && turn.unverified !== null) {
     const head = turn.verify.headHash.slice(0, 12);
     return {
@@ -434,8 +424,7 @@ export function verdictOf(turn: TurnRecord, g: Glyphs, verifying: boolean): Verd
       role: "warn",
     };
   }
-  // Decided word (spec §6.2). The glyph that combines it with a verify is Q10, so none is drawn.
-  if (turn.status === "interrupted") return { text: "interrupted", role: "warn" };
+  // Row 13: otherwise
   return null;
 }
 
@@ -541,10 +530,12 @@ export type StatusInput = {
   readonly totalSeconds: number;
   readonly requestedModel: string | null;
   readonly servedModel: string | null;
+  /** True when a seat error from `thread/start` is pending (§3.2 row 1, §3.4). */
+  readonly seatError?: boolean;
 };
 
-/** Status center. `ready` is accent, never green. Q10 states get no invented word. */
-export function statusCenter(input: StatusInput): { word: string; role: Role } | null {
+/** Status center (D-503, D-514, D-756 §3.2). `ready` is accent, never green. Never returns null. */
+export function statusCenter(input: StatusInput): { word: string; role: Role } {
   switch (input.phase) {
     case "turn":
       return { word: "streaming", role: "accent" };
@@ -552,29 +543,52 @@ export function statusCenter(input: StatusInput): { word: string; role: Role } |
       return { word: "verifying…", role: "dim" };
     case "chain-failed":
       return { word: "chain failed", role: "err" };
-    case "engine-stopped":
+    case "engine-stopped": {
+      const last = input.turns[input.turns.length - 1];
+      if (last?.stopCause?.kind === "violation") return { word: "error", role: "err" };
       return { word: "engine stopped", role: "err" };
+    }
     case "session-start-failed":
       return { word: "session start failed", role: "err" };
     case "torn-tail":
-      return null;
+      return { word: "unverified", role: "warn" };
     default: {
+      // 1: pending seat error from thread/start
+      if (input.seatError === true) return { word: "error", role: "err" };
+      // 2: no turns
       const last = input.turns[input.turns.length - 1];
       if (last === undefined) return { word: "ready", role: "accent" };
+      // 3: revoked
+      if (last.revoked) return { word: "chain failed", role: "err" };
+      // 4: stopCause violation
+      if (last.stopCause?.kind === "violation") return { word: "error", role: "err" };
+      // 5: stopCause idle-timeout or interrupt-unanswered
       if (
-        last.revoked ||
-        last.status === "failed" ||
-        last.status === "unknown" ||
-        last.status === "interrupted" ||
-        last.unverified !== null
+        last.stopCause?.kind === "idle-timeout" ||
+        last.stopCause?.kind === "interrupt-unanswered"
       ) {
-        return null;
+        return { word: "engine stopped", role: "err" };
       }
-      if (last.verify?.kind === "verified" && last.status === "completed") {
+      // 6: failed, unknown, or running after end
+      if (last.status === "failed" || last.status === "unknown" || last.status === "running") {
+        return { word: "error", role: "err" };
+      }
+      // 6a: interrupted with verify deadline (Iris I-3, SPEC:510)
+      if (last.status === "interrupted" && last.verify?.kind === "interrupted") {
+        return { word: "unverified", role: "warn" };
+      }
+      // 7: interrupted
+      if (last.status === "interrupted") return { word: "interrupted", role: "warn" };
+      // 8: verified, completed, unverified === null
+      if (
+        last.verify?.kind === "verified" &&
+        last.status === "completed" &&
+        last.unverified === null
+      ) {
         return { word: "ready", role: "accent" };
       }
-      if (last.status === "running") return { word: "streaming", role: "accent" };
-      return null;
+      // 9: otherwise (unverified reason set, verify deadline, or verify could not run)
+      return { word: "unverified", role: "warn" };
     }
   }
 }
