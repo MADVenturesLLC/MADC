@@ -142,13 +142,24 @@ function sendPrompt(tty: VirtualTty, text: string): void {
 function writeScriptedEngine(filePath: string, bodyJs: string): void {
   writeFileSync(
     filePath,
-    `import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+    `import { appendFileSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 const home = process.env.MADC_HOME;
-const tid = "thr_eng" + String(process.pid).padStart(6, "0");
+const tid = process.env.MADC_TEST_TID || ("thr_eng" + String(process.pid).padStart(6, "0"));
 const sfile = join(home, "sessions", tid + ".jsonl");
+const markReady = () => {
+  const rf = process.env.MADC_TEST_READY_FILE;
+  if (rf) {
+    writeFileSync(rf + ".tmp", "ready");
+    renameSync(rf + ".tmp", rf);
+  }
+};
+const writePidAtomic = (p) => {
+  writeFileSync(p + ".tmp", String(process.pid));
+  renameSync(p + ".tmp", p);
+};
 let seq = 0; let prev = "0".repeat(64);
 const sorted = (v) => JSON.stringify(v, (_k, x) => x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(k => [k, x[k]])) : x);
 const app = (type, payload) => {
@@ -343,6 +354,20 @@ describe("D-756 verdict words & stops (V1–V7)", () => {
         false,
         {
           text: `${g.cross} protocol violation after the turn ended: x protocol violation: y`,
+          role: "err",
+        },
+      );
+      check(
+        "row E5 case-sensitive prefix untouched (L5)",
+        makeTurn({
+          status: "running",
+          verify: verifyOk,
+          unverified: null,
+          stopCause: { kind: "violation", message: "Protocol violation: x" },
+        }),
+        false,
+        {
+          text: `${g.cross} protocol violation after the turn ended: Protocol violation: x`,
           role: "err",
         },
       );
@@ -773,7 +798,7 @@ rl.on("line", (line) => {
         readonly name: string;
         readonly engineBody: string;
         readonly turnIdleMs?: number;
-        readonly sendSignalAfterMs?: { signal: "SIGINT" | "SIGTERM"; ms: number };
+        readonly sendSignalOnReady?: "SIGINT" | "SIGTERM";
         readonly expectedExit: number;
         readonly expectedLine: (g: ReturnType<typeof glyphsFor>) => RegExp | string;
         readonly expectedColorRole: "ok" | "warn" | "err";
@@ -883,7 +908,7 @@ rl.on("line", (line) => {
         },
         {
           name: "row 5 V3b (user SIGINT answered + non-JSON -> row 5 interrupted, yellow, exit 130)",
-          sendSignalAfterMs: { signal: "SIGINT", ms: 80 },
+          sendSignalOnReady: "SIGINT",
           engineBody: `rl.on("close", () => { process.stdout.write("not json\\n"); process.exit(0); });
 let cur = null;
 rl.on("line", (line) => {
@@ -893,6 +918,7 @@ rl.on("line", (line) => {
   else if (m.method === "turn/start") {
     cur = "turn_1"; app("turn.start", { turnId: cur, input: [{ type: "text", text: "hi" }] });
     send({ id: m.id, result: { turn: { id: cur, threadId: tid, status: "inProgress", items: [], error: null, startedAt: 1, completedAt: null } } });
+    markReady();
   } else if (m.method === "turn/interrupt") {
     send({ id: m.id, result: {} });
     app("turn.end", { turnId: cur, status: "interrupted", error: null });
@@ -1072,7 +1098,7 @@ rl.on("line", (line) => {
         },
         {
           name: "row 9 SIGINT unanswered (kills M84)",
-          sendSignalAfterMs: { signal: "SIGINT", ms: 80 },
+          sendSignalOnReady: "SIGINT",
           engineBody: `rl.on("close", () => process.exit(0));
 rl.on("line", (line) => {
   const m = JSON.parse(line); if (m.id === undefined) return;
@@ -1081,6 +1107,7 @@ rl.on("line", (line) => {
   else if (m.method === "turn/start") {
     const turnId = "turn_1"; app("turn.start", { turnId, input: [{ type: "text", text: "hi" }] });
     send({ id: m.id, result: { turn: { id: turnId, threadId: tid, status: "inProgress", items: [], error: null, startedAt: 1, completedAt: null } } });
+    markReady();
   }
 });`,
           expectedExit: 130,
@@ -1089,7 +1116,7 @@ rl.on("line", (line) => {
         },
         {
           name: "row 9 SIGTERM (kills M84)",
-          sendSignalAfterMs: { signal: "SIGTERM", ms: 80 },
+          sendSignalOnReady: "SIGTERM",
           engineBody: `rl.on("close", () => process.exit(0));
 rl.on("line", (line) => {
   const m = JSON.parse(line); if (m.id === undefined) return;
@@ -1098,6 +1125,7 @@ rl.on("line", (line) => {
   else if (m.method === "turn/start") {
     const turnId = "turn_1"; app("turn.start", { turnId, input: [{ type: "text", text: "hi" }] });
     send({ id: m.id, result: { turn: { id: turnId, threadId: tid, status: "inProgress", items: [], error: null, startedAt: 1, completedAt: null } } });
+    markReady();
   }
 });`,
           expectedExit: 143,
@@ -1122,24 +1150,40 @@ rl.on("line", (line) => {
           const env: Record<string, string> = ascii
             ? { TERM: "xterm-256color", LANG: "C", COLORTERM: "truecolor" }
             : { TERM: "xterm-256color", LANG: "en_US.UTF-8", COLORTERM: "truecolor" };
-          let sigTimer: ReturnType<typeof setTimeout> | undefined;
-          if (sc.sendSignalAfterMs !== undefined) {
-            const { signal, ms } = sc.sendSignalAfterMs;
-            sigTimer = setTimeout(() => {
-              process.emit(signal);
-            }, ms);
+          const readyFile =
+            sc.sendSignalOnReady !== undefined ? join(home, "ready.flag") : undefined;
+          if (readyFile !== undefined) {
+            process.env.MADC_TEST_READY_FILE = readyFile;
           }
-          const code = await runOneShot(
-            makeIo(home, eng, { stdout, stderr, env, stdinIsTTY: false }),
-            {
+          let sigPoll: ReturnType<typeof setInterval> | undefined;
+          let sigDelay: ReturnType<typeof setTimeout> | undefined;
+          if (sc.sendSignalOnReady !== undefined && readyFile !== undefined) {
+            const signal = sc.sendSignalOnReady;
+            sigPoll = setInterval(() => {
+              if (!existsSync(readyFile)) return;
+              if (sigPoll !== undefined) {
+                clearInterval(sigPoll);
+                sigPoll = undefined;
+              }
+              sigDelay = setTimeout(() => {
+                process.emit(signal);
+              }, 25);
+            }, 10);
+          }
+          let code: number;
+          try {
+            code = await runOneShot(makeIo(home, eng, { stdout, stderr, env, stdinIsTTY: false }), {
               prompt: "hi",
               seatId: undefined,
               json: false,
               home,
               turnIdleMs: sc.turnIdleMs ?? 600_000,
-            },
-          );
-          if (sigTimer !== undefined) clearTimeout(sigTimer);
+            });
+          } finally {
+            if (sigPoll !== undefined) clearInterval(sigPoll);
+            if (sigDelay !== undefined) clearTimeout(sigDelay);
+            delete process.env.MADC_TEST_READY_FILE;
+          }
           assert.equal(code, sc.expectedExit, `V3 (${sc.name}, ascii=${ascii}) exit code`);
           const g = glyphsFor(ascii);
           const raw = stderr.text();
@@ -1190,6 +1234,167 @@ rl.on("line", (line) => {
           const parsed = JSON.parse(outJ.text().trim()) as Record<string, unknown>;
           sc.checkJson(parsed);
         }
+      }
+
+      // L4: exact normalised pre-change (origin/main 794ac78) byte-for-byte parity in --json,
+      // non-TTY, and tier-W receipt modes for verified, after-turn exit 7, and after-turn non-JSON.
+      const l4Cases: ReadonlyArray<{
+        readonly id: string;
+        readonly engineBody: string;
+        readonly exit: number;
+        readonly jsonStdout: string;
+        readonly nonTtyStdout: string;
+        readonly nonTtyStderr: string;
+        readonly tierWStdout: string;
+        readonly tierWReceipt: string;
+      }> = [
+        {
+          id: "verified",
+          engineBody: `rl.on("close", () => process.exit(0));
+rl.on("line", (line) => {
+  const m = JSON.parse(line); if (m.id === undefined) return;
+  if (m.method === "initialize") send({ id: m.id, result: { serverInfo: { name: "madc-engine", version: "0.0.0" }, protocolVersion: "madc-m1/1" } });
+  else if (m.method === "thread/start") { initSession(); send({ id: m.id, result: { thread: { id: tid, seatId: "madc-default", cwd: null, createdAt: 1, updatedAt: 1, status: "active", preview: "" } } }); }
+  else if (m.method === "turn/start") {
+    const turnId = "turn_1"; app("turn.start", { turnId, input: [{ type: "text", text: "hi" }] });
+    send({ id: m.id, result: { turn: { id: turnId, threadId: tid, status: "inProgress", items: [], error: null, startedAt: 1, completedAt: null } } });
+    const items = [{ id: "m1", kind: "agentMessage", status: "completed", text: "ok" }];
+    app("item", { turnId, item: items[0] }); app("turn.end", { turnId, status: "completed", error: null });
+    send({ method: "turn/completed", params: { turn: { id: turnId, threadId: tid, status: "completed", items, error: null, startedAt: 1, completedAt: 2 } } });
+  }
+});`,
+          exit: 0,
+          jsonStdout:
+            '{"ok":true,"exitCode":0,"madcVersion":"0.0.0","protocolVersion":"madc-m1/1","seatId":"madc-default","threadId":"thr_l4det001","turn":{"id":"turn_1","status":"completed","error":null,"durationMs":1},"text":"ok","servedModel":null,"session":{"path":"<HOME>/sessions/thr_l4det001.jsonl","seq":3,"headHash":"c80e8b0ea4499257676f32af0dbe36e9e590aa974ab7ab41913fb8ac3e462750","chain":"verified"},"error":null}\n',
+          nonTtyStdout: "ok\n",
+          nonTtyStderr:
+            "─ receipt ─────────────────────────────────────────────\n turn     COMPLETED            turn_1          0.0s\n model    NO RECEIPT\n session  <HOME>/sessions/thr_l4det001.jsonl\n          seq 3 · head c80e8b0ea449 · chain VERIFIED\n exit     0\n",
+          tierWStdout: "ok\n",
+          tierWReceipt:
+            "─ receipt ─────────────────────────────────────────────\n turn     \u001b[1;32mCOMPLETED\u001b[0m            turn_1          0.0s\n model    \u001b[1;33mNO RECEIPT\u001b[0m\n session  <HOME>/sessions/thr_l4det001.jsonl\n          seq 3 · head \u001b[36mc80e8b0ea449\u001b[0m · \u001b[32mchain VERIFIED\u001b[0m\n exit     \u001b[32m0\u001b[0m\n",
+        },
+        {
+          id: "after_turn_exit_7",
+          engineBody: `rl.on("close", () => process.exit(7));
+rl.on("line", (line) => {
+  const m = JSON.parse(line); if (m.id === undefined) return;
+  if (m.method === "initialize") send({ id: m.id, result: { serverInfo: { name: "madc-engine", version: "0.0.0" }, protocolVersion: "madc-m1/1" } });
+  else if (m.method === "thread/start") { initSession(); send({ id: m.id, result: { thread: { id: tid, seatId: "madc-default", cwd: null, createdAt: 1, updatedAt: 1, status: "active", preview: "" } } }); }
+  else if (m.method === "turn/start") {
+    const turnId = "turn_1"; app("turn.start", { turnId, input: [{ type: "text", text: "hi" }] });
+    send({ id: m.id, result: { turn: { id: turnId, threadId: tid, status: "inProgress", items: [], error: null, startedAt: 1, completedAt: null } } });
+    const items = [{ id: "m1", kind: "agentMessage", status: "completed", text: "done" }];
+    app("item", { turnId, item: items[0] }); app("turn.end", { turnId, status: "completed", error: null });
+    send({ method: "turn/completed", params: { turn: { id: turnId, threadId: tid, status: "completed", items, error: null, startedAt: 1, completedAt: 2 } } });
+  }
+});`,
+          exit: 3,
+          jsonStdout:
+            '{"ok":false,"exitCode":3,"madcVersion":"0.0.0","protocolVersion":"madc-m1/1","seatId":"madc-default","threadId":"thr_l4det001","turn":{"id":"turn_1","status":"completed","error":null,"durationMs":1},"text":"done","servedModel":null,"session":{"path":"<HOME>/sessions/thr_l4det001.jsonl","seq":3,"headHash":"bb44dff62f93f123bbad3cfe064b475256bce606d543757c993721edaba853b2","chain":"verified"},"error":{"code":null,"message":"engine exited with code 7 after the turn","class":"engine"}}\n',
+          nonTtyStdout: "done\n",
+          nonTtyStderr:
+            "─ receipt ─────────────────────────────────────────────\n turn     COMPLETED            turn_1          0.0s\n model    NO RECEIPT\n session  <HOME>/sessions/thr_l4det001.jsonl\n          seq 3 · head bb44dff62f93 · chain VERIFIED\n error    engine: engine exited with code 7 after the turn\n exit     3\n",
+          tierWStdout: "done\n",
+          tierWReceipt:
+            "─ receipt ─────────────────────────────────────────────\n turn     \u001b[33mCOMPLETED\u001b[0m            turn_1          0.0s\n model    \u001b[1;33mNO RECEIPT\u001b[0m\n session  <HOME>/sessions/thr_l4det001.jsonl\n          seq 3 · head \u001b[36mbb44dff62f93\u001b[0m · \u001b[32mchain VERIFIED\u001b[0m\n\u001b[31m error    engine: engine exited with code 7 after the turn\u001b[0m\n exit     \u001b[1;31m3\u001b[0m\n",
+        },
+        {
+          id: "after_turn_non_json",
+          engineBody: `rl.on("close", () => { process.stdout.write("not json\\n"); process.exit(7); });
+rl.on("line", (line) => {
+  const m = JSON.parse(line); if (m.id === undefined) return;
+  if (m.method === "initialize") send({ id: m.id, result: { serverInfo: { name: "madc-engine", version: "0.0.0" }, protocolVersion: "madc-m1/1" } });
+  else if (m.method === "thread/start") { initSession(); send({ id: m.id, result: { thread: { id: tid, seatId: "madc-default", cwd: null, createdAt: 1, updatedAt: 1, status: "active", preview: "" } } }); }
+  else if (m.method === "turn/start") {
+    const turnId = "turn_1"; app("turn.start", { turnId, input: [{ type: "text", text: "hi" }] });
+    send({ id: m.id, result: { turn: { id: turnId, threadId: tid, status: "inProgress", items: [], error: null, startedAt: 1, completedAt: null } } });
+    const items = [{ id: "m1", kind: "agentMessage", status: "completed", text: "done" }];
+    app("item", { turnId, item: items[0] }); app("turn.end", { turnId, status: "completed", error: null });
+    send({ method: "turn/completed", params: { turn: { id: turnId, threadId: tid, status: "completed", items, error: null, startedAt: 1, completedAt: 2 } } });
+  }
+});`,
+          exit: 3,
+          jsonStdout:
+            '{"ok":false,"exitCode":3,"madcVersion":"0.0.0","protocolVersion":"madc-m1/1","seatId":"madc-default","threadId":"thr_l4det001","turn":{"id":"turn_1","status":"completed","error":null,"durationMs":1},"text":"done","servedModel":null,"session":{"path":"<HOME>/sessions/thr_l4det001.jsonl","seq":3,"headHash":"bb44dff62f93f123bbad3cfe064b475256bce606d543757c993721edaba853b2","chain":"verified"},"error":{"code":null,"message":"protocol violation: non-JSON line on engine stdout","class":"engine"}}\n',
+          nonTtyStdout: "done\n",
+          nonTtyStderr:
+            "─ receipt ─────────────────────────────────────────────\n turn     COMPLETED            turn_1          0.0s\n model    NO RECEIPT\n session  <HOME>/sessions/thr_l4det001.jsonl\n          seq 3 · head bb44dff62f93 · chain VERIFIED\n error    engine: protocol violation: non-JSON line on engine stdout\n exit     3\n",
+          tierWStdout: "done\n",
+          tierWReceipt:
+            "─ receipt ─────────────────────────────────────────────\n turn     \u001b[33mCOMPLETED\u001b[0m            turn_1          0.0s\n model    \u001b[1;33mNO RECEIPT\u001b[0m\n session  <HOME>/sessions/thr_l4det001.jsonl\n          seq 3 · head \u001b[36mbb44dff62f93\u001b[0m · \u001b[32mchain VERIFIED\u001b[0m\n\u001b[31m error    engine: protocol violation: non-JSON line on engine stdout\u001b[0m\n exit     \u001b[1;31m3\u001b[0m\n",
+        },
+      ];
+      process.env.MADC_TEST_TID = "thr_l4det001";
+      try {
+        for (const c of l4Cases) {
+          const sub = join(dir, `l4_${c.id}`);
+          const eng = join(sub, "eng.mjs");
+          mkdirSync(sub, { recursive: true });
+          writeScriptedEngine(eng, c.engineBody);
+
+          // --json
+          const hJ = join(sub, "j");
+          mkdirSync(hJ, { recursive: true });
+          const outJ = new RecordingOut();
+          const errJ = new RecordingOut();
+          const codeJ = await runOneShot(
+            makeIo(hJ, eng, { stdout: outJ, stderr: errJ, stdinIsTTY: false }),
+            { prompt: "hi", seatId: undefined, json: true, home: hJ, turnIdleMs: 600_000 },
+          );
+          assert.equal(codeJ, c.exit, `L4 (${c.id} --json) exit`);
+          assert.equal(errJ.text(), "", `L4 (${c.id} --json) stderr empty`);
+          assert.equal(
+            outJ.text().replaceAll(hJ, "<HOME>"),
+            c.jsonStdout,
+            `L4 (${c.id} --json) byte-identical to main`,
+          );
+
+          // non-TTY
+          const hN = join(sub, "n");
+          mkdirSync(hN, { recursive: true });
+          const outN = new RecordingOut();
+          const errN = new RecordingOut();
+          const codeN = await runOneShot(
+            makeIo(hN, eng, {
+              stdout: outN,
+              stderr: errN,
+              stdoutIsTTY: false,
+              stderrIsTTY: false,
+              stdinIsTTY: false,
+              env: { TERM: "dumb", LANG: "en_US.UTF-8" },
+            }),
+            { prompt: "hi", seatId: undefined, json: false, home: hN, turnIdleMs: 600_000 },
+          );
+          assert.equal(codeN, c.exit, `L4 (${c.id} non-TTY) exit`);
+          assert.equal(outN.text(), c.nonTtyStdout, `L4 (${c.id} non-TTY) stdout`);
+          assert.equal(
+            errN.text().replaceAll(hN, "<HOME>"),
+            c.nonTtyStderr,
+            `L4 (${c.id} non-TTY) stderr byte-identical to main`,
+          );
+
+          // tier-W receipt bytes (after the verdict line)
+          const hW = join(sub, "w");
+          mkdirSync(hW, { recursive: true });
+          const outW = new RecordingOut();
+          const errW = new RecordingOut();
+          const codeW = await runOneShot(
+            makeIo(hW, eng, { stdout: outW, stderr: errW, stdinIsTTY: false }),
+            { prompt: "hi", seatId: undefined, json: false, home: hW, turnIdleMs: 600_000 },
+          );
+          assert.equal(codeW, c.exit, `L4 (${c.id} tier-W) exit`);
+          assert.equal(outW.text(), c.tierWStdout, `L4 (${c.id} tier-W) stdout`);
+          const errWNorm = errW.text().replaceAll(hW, "<HOME>");
+          const rIdx = errWNorm.indexOf("─ receipt ");
+          assert.ok(rIdx >= 0, `L4 (${c.id} tier-W) receipt present`);
+          assert.equal(
+            errWNorm.slice(rIdx),
+            c.tierWReceipt,
+            `L4 (${c.id} tier-W) receipt bytes identical to main`,
+          );
+        }
+      } finally {
+        delete process.env.MADC_TEST_TID;
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -1344,7 +1549,7 @@ rl.on("line", (line) => {
       const engB = join(subB, "eng.mjs");
       writeScriptedEngine(
         engB,
-        `writeFileSync(${JSON.stringify(pidFileB)}, String(process.pid));
+        `writePidAtomic(${JSON.stringify(pidFileB)});
 rl.on("close", () => { setInterval(() => {}, 1000); });
 rl.on("line", (line) => {
   const m = JSON.parse(line); if (m.id === undefined) return;
@@ -1435,7 +1640,7 @@ rl.on("line", (line) => {
           engD,
           `appendFileSync(${JSON.stringify(pidFileD)}, String(process.pid) + "\\n");
 rl.on("close", () => {
-  writeFileSync(${JSON.stringify(eofFileD)}, String(process.pid));
+  writePidAtomic(${JSON.stringify(eofFileD)});
   setInterval(() => {}, 1000);
 });
 rl.on("line", (line) => {
@@ -1468,10 +1673,13 @@ rl.on("line", (line) => {
         appD.onDoctorFinished(1);
         sendPrompt(ttyD, "violate");
         // Wait until the engine received stdin EOF (meaning #stopEngineForViolation is mid-close on #stoppingClient!)
-        await until(() => existsSync(eofFileD), `V5(${action}): stop in flight`);
+        await until(
+          () => existsSync(eofFileD) && Number(readFileSync(eofFileD, "utf8").trim()) > 0,
+          `V5(${action}): stop in flight`,
+        );
         const pidOld = Number(readFileSync(eofFileD, "utf8").trim());
         assert.ok(
-          isPidAlive(pidOld),
+          pidOld > 0 && isPidAlive(pidOld),
           `V5(${action}): old engine still alive during KILL_AFTER_MS window`,
         );
 
@@ -1600,7 +1808,7 @@ rl.on("line", (line) => {
       writeScriptedEngine(
         engB,
         `rl.on("close", () => {
-  writeFileSync(${JSON.stringify(eofFileB)}, String(process.pid));
+  writePidAtomic(${JSON.stringify(eofFileB)});
   setInterval(() => {}, 1000);
 });
 let cur = null;
@@ -1657,9 +1865,12 @@ rl.on("line", (line) => {
       await appB.start();
       appB.onDoctorFinished(1);
       sendPrompt(ttyB, "go");
-      await until(() => existsSync(eofFileB), "V6(b): D-763 stop in flight");
+      await until(
+        () => existsSync(eofFileB) && Number(readFileSync(eofFileB, "utf8").trim()) > 0,
+        "V6(b): D-763 stop in flight",
+      );
       const pidB = Number(readFileSync(eofFileB, "utf8").trim());
-      assert.ok(isPidAlive(pidB), "engine alive inside KILL_AFTER_MS window");
+      assert.ok(pidB > 0 && isPidAlive(pidB), "engine alive inside KILL_AFTER_MS window");
       // Quit during the D-763 stop window!
       ttyB.key("ctrl-d");
       await until(() => exitCodeB !== null, "V6(b): quit finished", 5_000);
@@ -1727,7 +1938,7 @@ rl.on("line", (line) => {
       const engD = join(subD, "eng.mjs");
       writeScriptedEngine(
         engD,
-        `writeFileSync(${JSON.stringify(pidFileD)}, String(process.pid));
+        `writePidAtomic(${JSON.stringify(pidFileD)});
 rl.on("close", () => process.exit(0));
 let cur = null;
 rl.on("line", (line) => {
@@ -1837,28 +2048,79 @@ rl.on("line", (line) => {
         assert.match(stripAnsi(raw), /chain FAILED line 4:/);
       }
 
-      // (b) Torn tail --json: session.chain === "failed", exact keys (NO failureKind key; kills M65)
-      const homeJ = join(dir, "torn_json");
-      mkdirSync(homeJ, { recursive: true });
-      const outJ = new RecordingOut();
-      const errJ = new RecordingOut();
-      const codeJ = await runOneShot(
-        makeIo(homeJ, engTorn, { stdout: outJ, stderr: errJ, stdinIsTTY: false }),
-        { prompt: "hi", seatId: undefined, json: true, home: homeJ, turnIdleMs: 600_000 },
-      );
-      assert.equal(codeJ, EXIT.session);
-      assert.equal(errJ.text(), "");
-      const parsed = JSON.parse(outJ.text().trim()) as {
-        session: Record<string, unknown>;
-      };
-      assert.equal(parsed.session.chain, "failed");
-      assert.equal(parsed.session.line, 4);
-      assert.equal(typeof parsed.session.reason, "string");
-      assert.deepEqual(
-        Object.keys(parsed.session).sort(),
-        ["chain", "headHash", "line", "path", "reason", "seq"],
-        "V7 / M65: SessionOut in --json must NOT contain failureKind or any new key",
-      );
+      // (b) Torn tail --json, non-TTY, and tier-W receipt byte-identical to pre-change main (L4, kills M65)
+      process.env.MADC_TEST_TID = "thr_l4det001";
+      try {
+        const homeJ = join(dir, "torn_json");
+        mkdirSync(homeJ, { recursive: true });
+        const outJ = new RecordingOut();
+        const errJ = new RecordingOut();
+        const codeJ = await runOneShot(
+          makeIo(homeJ, engTorn, { stdout: outJ, stderr: errJ, stdinIsTTY: false }),
+          { prompt: "hi", seatId: undefined, json: true, home: homeJ, turnIdleMs: 600_000 },
+        );
+        assert.equal(codeJ, EXIT.session);
+        assert.equal(errJ.text(), "");
+        assert.equal(
+          outJ.text().replaceAll(homeJ, "<HOME>"),
+          '{"ok":false,"exitCode":5,"madcVersion":"0.0.0","protocolVersion":"madc-m1/1","seatId":"madc-default","threadId":"thr_l4det001","turn":{"id":"turn_v7","status":"completed","error":null,"durationMs":1},"text":"","servedModel":null,"session":{"path":"<HOME>/sessions/thr_l4det001.jsonl","seq":null,"headHash":null,"chain":"failed","line":4,"reason":"unterminated last line"},"error":{"code":null,"message":"chain FAILED line 4: unterminated last line","class":"session"}}\n',
+          "V7 / L4 / M65: torn-tail --json must be byte-identical to main (no failureKind key)",
+        );
+        const parsed = JSON.parse(outJ.text().trim()) as {
+          session: Record<string, unknown>;
+        };
+        assert.deepEqual(
+          Object.keys(parsed.session).sort(),
+          ["chain", "headHash", "line", "path", "reason", "seq"],
+          "V7 / M65: SessionOut in --json must NOT contain failureKind or any new key",
+        );
+
+        // Torn tail non-TTY byte-identical to main
+        const homeN = join(dir, "torn_nontty");
+        mkdirSync(homeN, { recursive: true });
+        const outN = new RecordingOut();
+        const errN = new RecordingOut();
+        const codeN = await runOneShot(
+          makeIo(homeN, engTorn, {
+            stdout: outN,
+            stderr: errN,
+            stdoutIsTTY: false,
+            stderrIsTTY: false,
+            stdinIsTTY: false,
+            env: { TERM: "dumb", LANG: "en_US.UTF-8" },
+          }),
+          { prompt: "hi", seatId: undefined, json: false, home: homeN, turnIdleMs: 600_000 },
+        );
+        assert.equal(codeN, EXIT.session);
+        assert.equal(outN.text(), "");
+        assert.equal(
+          errN.text().replaceAll(homeN, "<HOME>"),
+          "─ receipt ─────────────────────────────────────────────\n turn     COMPLETED            turn_v7         0.0s\n model    NO RECEIPT\n session  <HOME>/sessions/thr_l4det001.jsonl\n          chain FAILED line 4: unterminated last line\n error    session: chain FAILED line 4: unterminated last line\n exit     5\n",
+          "V7 / L4: torn-tail non-TTY stderr byte-identical to main",
+        );
+
+        // Torn tail tier-W receipt bytes identical to main
+        const homeW = join(dir, "torn_tierw");
+        mkdirSync(homeW, { recursive: true });
+        const outW = new RecordingOut();
+        const errW = new RecordingOut();
+        const codeW = await runOneShot(
+          makeIo(homeW, engTorn, { stdout: outW, stderr: errW, stdinIsTTY: false }),
+          { prompt: "hi", seatId: undefined, json: false, home: homeW, turnIdleMs: 600_000 },
+        );
+        assert.equal(codeW, EXIT.session);
+        assert.equal(outW.text(), "");
+        const errWNorm = errW.text().replaceAll(homeW, "<HOME>");
+        const rIdx = errWNorm.indexOf("─ receipt ");
+        assert.ok(rIdx >= 0);
+        assert.equal(
+          errWNorm.slice(rIdx),
+          "─ receipt ─────────────────────────────────────────────\n turn     \u001b[33mCOMPLETED\u001b[0m            turn_v7         0.0s\n model    \u001b[1;33mNO RECEIPT\u001b[0m\n session  <HOME>/sessions/thr_l4det001.jsonl\n          \u001b[1;31mchain FAILED\u001b[0;31m line 4: unterminated last line\u001b[0m\n\u001b[31m error    session: \u001b[1;31mchain FAILED\u001b[0;31m line 4: unterminated last line\u001b[0m\n exit     \u001b[1;31m5\u001b[0m\n",
+          "V7 / L4: torn-tail tier-W receipt bytes identical to main",
+        );
+      } finally {
+        delete process.env.MADC_TEST_TID;
+      }
 
       // (c) Integrity failure stays red `✗ chain FAILED line 4: ...` (kills M66)
       const homeBad = join(dir, "bad_utf8");

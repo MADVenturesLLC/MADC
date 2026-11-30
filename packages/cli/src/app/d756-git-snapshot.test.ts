@@ -517,6 +517,75 @@ rl.on("line", (line) => {
         (g) => g.ts >= turnStart.ts && g.ts < verdictPaintAt,
       );
       assert.equal(midStreamStarts.length, 0, "T3p: no git invocation starts mid-stream");
+
+      // (b) L1: Ctrl-D at ~300 ms during a slow startup git refresh skips doctor engine spawn,
+      //     skips first prompt / turn/start, and writes no frame after terminal restore.
+      const subQ = join(dir, "quit_during_startup");
+      const homeQ = join(subQ, "home");
+      const cwdQ = join(subQ, "work");
+      mkdirSync(homeQ, { recursive: true });
+      mkdirSync(cwdQ, { recursive: true });
+      const spawnLogQ = join(subQ, "engine.log");
+      const slowBinQ = makeFakeGit(
+        subQ,
+        `sleep 1.2
+if [ "$1" = "rev-parse" ] && [ "$2" = "--is-inside-work-tree" ]; then echo false; exit 0; fi
+exit 1`,
+      );
+      const engineScriptQ = join(subQ, "q-engine.mjs");
+      writeFileSync(
+        engineScriptQ,
+        `import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(spawnLogQ)}, "spawn\\n");
+process.exit(1);
+`,
+        "utf8",
+      );
+      process.env.PATH = `${slowBinQ}${delimiter}${prevPath}`;
+      const ttyQ = new VirtualTty(110, 32);
+      let quitApp: WitnessApp | null = null;
+      const exitPQ = runWitnessApp({
+        io: makeIo(homeQ, cwdQ, {
+          engineEntry: engineScriptQ,
+          env: {
+            TERM: "xterm-256color",
+            LANG: "en_US.UTF-8",
+            COLORTERM: "truecolor",
+            MADC_HOME: homeQ,
+          },
+        }),
+        home: homeQ,
+        turnIdleMs: 600_000,
+        firstPrompt: "should never run",
+        tty: ttyQ,
+        onApp: (a) => {
+          quitApp = a;
+        },
+      });
+      await new Promise((r) => setTimeout(r, 300));
+      ttyQ.key("ctrl-d");
+      const codeQ = await exitPQ;
+      assert.equal(codeQ, 0, "L1: Ctrl-D during startup git refresh exits 0");
+      await new Promise((r) => setTimeout(r, 250));
+      const rawTtyQ = ttyQ.chunks.join("");
+      const restoreIdx = rawTtyQ.lastIndexOf("\u001b[?1049l");
+      assert.ok(restoreIdx >= 0, "L1: restore sequence written on quit");
+      assert.equal(
+        rawTtyQ.slice(restoreIdx + "\u001b[?1049l".length),
+        "",
+        "L1: start() must not paint after terminal restore when quit arrived during startup git refresh",
+      );
+      // Even a direct late onFirstPrompt() call after quit must not spawn an engine.
+      const appRef = quitApp as WitnessApp | null;
+      assert.ok(appRef !== null);
+      appRef.onDoctorFinished(1);
+      await appRef.onFirstPrompt();
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(
+        existsSync(spawnLogQ),
+        false,
+        "L1: quit during startup git refresh must spawn no doctor engine and send no turn/start",
+      );
     } finally {
       process.env.PATH = prevPath;
       rmSync(dir, { recursive: true, force: true });
@@ -537,6 +606,7 @@ rl.on("line", (line) => {
         "violation-protocol",
         "violation-nonprotocol",
         "engine-gone",
+        "engine-gone-past-idle",
         "chain-failed",
         "torn-tail",
         "quit-during-turn",
@@ -585,13 +655,6 @@ rl.on("line", (line) => {
   } else if (m.method === "turn/start") {
     curTurnId = "turn_1";
     app("turn.start", { turnId: curTurnId, input: [{ type: "text", text: "go" }] });
-    if (mode === "violation-nonprotocol") {
-      // Malformed turn/start result triggers EngineProtocolError; to trigger non-protocol catch-all
-      // (app:1267), we throw in test via custom verify or malformed response; here emit non-JSON for protocol:
-      send({ id: m.id, result: { turn: { id: curTurnId, threadId: tid, status: "inProgress", items: [], error: null, startedAt: 1, completedAt: null } } });
-      setTimeout(() => { process.stdout.write("not json\\n"); }, 10);
-      return;
-    }
     if (mode === "quit-during-turn") {
       // Hold turn/start unanswered so ctrl-d closes the engine and #runTurn returns into #send's
       // post-turn quit guard (killing M13 cleanly).
@@ -614,7 +677,7 @@ rl.on("line", (line) => {
       send({ method: "turn/completed", params: { turn: { id: curTurnId, threadId: tid, status: "interrupted", items: [], error: null, startedAt: 1, completedAt: 2 } } });
     } else if (mode === "violation-protocol") {
       send({ method: "turn/completed", params: { turn: { id: "bad", threadId: "wrong", status: "completed", items: [], error: null, startedAt: 1, completedAt: 2 } } });
-    } else if (mode === "engine-gone") {
+    } else if (mode === "engine-gone" || mode === "engine-gone-past-idle") {
       setTimeout(() => process.exit(3), 15);
     }
     // idle-answered, idle-unanswered, quit-during-turn stay silent until turn/interrupt or EOF
@@ -634,9 +697,27 @@ rl.on("line", (line) => {
         let sawVerdictBeforeTurnEndRefresh = false;
         let exited = false;
         const tty = new VirtualTty(110, 32);
-        const turnIdleMs = kind === "idle-answered" || kind === "idle-unanswered" ? 80 : 600_000;
+        const turnIdleMs =
+          kind === "idle-answered" || kind === "idle-unanswered"
+            ? 80
+            : kind === "engine-gone-past-idle"
+              ? 400
+              : 600_000;
+        const io = makeIo(home, cwd, { engineEntry: engineScript });
+        if (kind === "violation-nonprotocol") {
+          // L3: drive the real non-protocol error catch-all path (app.ts:1408-1411), same as V5(b).
+          let reads = 0;
+          Object.defineProperty(io, "stdinIsTTY", {
+            get() {
+              reads += 1;
+              if (reads >= 1) throw new Error("unexpected non-protocol error");
+              return true;
+            },
+            enumerable: true,
+          });
+        }
         const app = createApp(tty, {
-          io: makeIo(home, cwd, { engineEntry: engineScript }),
+          io,
           home,
           turnIdleMs,
           firstPrompt: null,
@@ -689,7 +770,7 @@ rl.on("line", (line) => {
                 app.phase !== "verifying",
               `settled phase for ${kind}`,
             );
-            await new Promise((r) => setTimeout(r, 40));
+            await new Promise((r) => setTimeout(r, kind === "engine-gone-past-idle" ? 2_700 : 40));
             assert.equal(
               refreshCalls,
               2,
@@ -700,6 +781,26 @@ rl.on("line", (line) => {
               true,
               `T4 / M9 / M10 (${kind}): verdict line must be painted BEFORE turn-end refresh starts`,
             );
+            if (kind === "engine-gone-past-idle") {
+              // M1: idle timer firing after mid-turn engine-gone must neither trigger a 2nd
+              // turn-end refresh nor overwrite the SPEC:294 verdict line with a false timeout.
+              const finalFrame = stripAnsi(tty.lastFrame().join("\n"));
+              assert.match(
+                finalFrame,
+                /✗ engine exited · turn not recorded as ended/,
+                "T4 (M1): verdict after engine-gone + idle deadline must stay SPEC:294",
+              );
+              assert.doesNotMatch(
+                finalFrame,
+                /timeout: no engine message/,
+                "T4 (M1): must not draw false idle-timeout line after engine-gone",
+              );
+              assert.doesNotMatch(
+                finalFrame,
+                /interrupt not answered/,
+                "T4 (M1): must not draw false interrupt-unanswered line after engine-gone",
+              );
+            }
           }
         } finally {
           await app.dispose();

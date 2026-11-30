@@ -7,7 +7,6 @@
  * refresh), caps stdout at 1 MiB, and supports synchronous SIGKILL cancellation.
  */
 import { type ChildProcess, spawn } from "node:child_process";
-import { stat } from "node:fs/promises";
 import type { GitSnapshot } from "./tokyo.ts";
 
 export const GIT_COMMAND_TIMEOUT_MS = 1_500;
@@ -66,7 +65,6 @@ function spawnGitCommand(
   let child: ChildProcess | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let settled = false;
-  let statPending = false;
   let exitedResolved = false;
   let resolveExited: () => void = () => {};
   const exited = new Promise<void>((r) => {
@@ -108,14 +106,7 @@ function spawnGitCommand(
     } catch (err) {
       resolveExited();
       const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code === "ENOENT") {
-        void stat(cwd).then(
-          (st) => finish(st.isDirectory() ? { kind: "missing" } : { kind: "error" }),
-          () => finish({ kind: "error" }),
-        );
-      } else {
-        finish({ kind: "error" });
-      }
+      finish(code === "ENOENT" ? { kind: "missing" } : { kind: "error" });
       return;
     }
 
@@ -144,23 +135,8 @@ function spawnGitCommand(
 
     child.on("error", (err: NodeJS.ErrnoException) => {
       resolveExited();
-      if (settled || statPending) return;
-      if (err.code === "ENOENT") {
-        // Node reports ENOENT both when `git` is missing from PATH and when `cwd` does not exist.
-        // Only treat it as `git-missing` when `cwd` itself is an existing directory.
-        // Hold `close` from beating the async `stat(cwd)` check.
-        statPending = true;
-        if (timer !== null) {
-          clearTimeout(timer);
-          timer = null;
-        }
-        void stat(cwd).then(
-          (st) => finish(st.isDirectory() ? { kind: "missing" } : { kind: "error" }),
-          () => finish({ kind: "error" }),
-        );
-      } else {
-        finish({ kind: "error" });
-      }
+      if (settled) return;
+      finish(err.code === "ENOENT" ? { kind: "missing" } : { kind: "error" });
     });
 
     child.on("exit", () => {
@@ -169,7 +145,7 @@ function spawnGitCommand(
 
     child.on("close", (code, signal) => {
       resolveExited();
-      if (settled || statPending) return;
+      if (settled) return;
       if (code === 0 && signal === null) {
         finish({ kind: "ok", out: Buffer.concat(chunks).toString("utf8").trim() });
       } else {

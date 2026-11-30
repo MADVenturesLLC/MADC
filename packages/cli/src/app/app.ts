@@ -240,6 +240,7 @@ export class WitnessApp {
   #gitTurnEpoch = 0;
   #gitHandle: GitSnapshotHandle | null = null;
   #gitPrevChildExit: Promise<void> | null = null;
+  #turnEndRefreshed = new WeakSet<TurnRecord>();
   #startupRefreshInFlight = false;
   #interruptPending = false;
   #firstPromptSent = false;
@@ -516,6 +517,17 @@ export class WitnessApp {
     }
   }
 
+  /** True once a quit flow has started (used by launch.ts to skip post-start doctor/first prompt). */
+  get quitting(): boolean {
+    return this.#quit !== null;
+  }
+
+  #refreshGitAtTurnEnd(turn: TurnRecord): void {
+    if (this.#turnEndRefreshed.has(turn)) return;
+    this.#turnEndRefreshed.add(turn);
+    void this.#refreshGitSnapshot(false);
+  }
+
   /** Test helper (T6): trigger one git refresh directly through the same serialised path. */
   triggerGitRefreshForTest(): Promise<void> {
     return this.#refreshGitSnapshot(false);
@@ -633,6 +645,7 @@ export class WitnessApp {
    * and when a launch row FAILED, only after the Enter acknowledgement (§5.1: the supplied
    * prompt must not silently bypass the FAIL gate the interactive path enforces). */
   async onFirstPrompt(): Promise<void> {
+    if (this.#quit !== null) return;
     if (this.#firstPromptSent || this.#firstPrompt === null) return;
     if (this.#doctorRunning) return; // the doctor is still streaming: launch.ts re-calls on finish
     if (this.doctor.failAtLaunch && this.phase === "launching") {
@@ -812,6 +825,7 @@ export class WitnessApp {
 
   // ------------------------------------------------------------------ engine + turns
   async #send(prompt: string): Promise<void> {
+    if (this.#quit !== null) return;
     this.seatError = null;
     this.input = "";
     if (this.#client === null) {
@@ -827,13 +841,14 @@ export class WitnessApp {
       };
       c.exited.then((code) => {
         if (this.#client === c && this.#currentTurn?.status === "running" && this.#quit === null) {
-          const midTurn = this.#currentTurn.realTurnId !== undefined;
+          const turn = this.#currentTurn;
+          const midTurn = turn.realTurnId !== undefined;
           this.#engineGone(`engine exited (code ${String(code)})`);
           // After turn/start answered, `done` stays unsettled after cancelWaiters(), so #send will
           // not reach step 9; #engineGone just painted the verdict line, so trigger the single
           // turn-end git refresh here (D-756 §2.4).
           if (midTurn) {
-            void this.#refreshGitSnapshot(false);
+            this.#refreshGitAtTurnEnd(turn);
           }
         }
       });
@@ -955,7 +970,7 @@ export class WitnessApp {
     this.#streamSeconds = null;
     this.paint();
     // §2.4 step 9 (D-502): start the turn-end git refresh after the verdict line is painted.
-    void this.#refreshGitSnapshot(false);
+    this.#refreshGitAtTurnEnd(turn);
   }
 
   #classifyItemErrorCode(turn: TurnRecord): number {
@@ -1190,7 +1205,9 @@ export class WitnessApp {
         },
       ];
       turn.unverified = `timeout: no engine message for ${deadline} ms`;
-      this.#setStopCause(turn, { kind: "idle-timeout", ms: deadline });
+      if (turn.status === "running") {
+        this.#setStopCause(turn, { kind: "idle-timeout", ms: deadline });
+      }
       softInterrupt?.();
     };
     let result: "completed" | "failed" | "interrupted" | "timeout" | "violation" | "engine-gone" =
@@ -1447,7 +1464,9 @@ export class WitnessApp {
       // Class 3 and the timeout reason are preserved; the post-turn verify still runs
       // after the exit (the caller narrows to verifying once this returns).
       client.cancelWaiters();
-      this.#setStopCause(turn, { kind: "interrupt-unanswered" });
+      if (turn.status === "running") {
+        this.#setStopCause(turn, { kind: "interrupt-unanswered" });
+      }
       this.sessionCodes = [
         ...this.sessionCodes,
         { code: EXIT.engine, reason: "interrupt not answered in 2 s · engine stopped" },
