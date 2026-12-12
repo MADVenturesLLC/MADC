@@ -16,6 +16,12 @@ export type ChainVerify =
   /** The verify never finished (deadline, abandoned by a signal). Never evidence. */
   | { readonly kind: "interrupted" };
 
+/** Display-only stop cause (D-756 §3.0): first writer wins; never in receipt, --json or exit code. */
+export type StopCause =
+  | { readonly kind: "idle-timeout"; readonly ms: number }
+  | { readonly kind: "interrupt-unanswered" }
+  | { readonly kind: "violation"; readonly message: string };
+
 /** How a recorded turn ended, from the client's own observation plus the final verify. */
 export type TurnRecord = {
   /** Client-side placeholder until turn/start answers; the engine id lands in `realTurnId`. */
@@ -41,6 +47,8 @@ export type TurnRecord = {
   unverified: string | null;
   /** True when this turn's range contains or follows a chain-FAILED line (R-b revocation). */
   revoked: boolean;
+  /** Display-only stop cause (D-756 §3.0): first writer wins; never cleared or overwritten. */
+  stopCause?: StopCause | null;
   startTime: number;
   endTime: number | null;
 };

@@ -270,16 +270,19 @@ export async function runWitnessApp(opts: LaunchOptions): Promise<number> {
     tty.onKey((k) => app.onKey(k));
     tty.onResize(() => app.onResize());
     void app.start().then(() => {
+      if (app.quitting) return;
       void collectDoctor(
         { ...io, stdout: { write: () => undefined } },
         { json: false, init: false },
         {
           onRow: (c) => {
+            if (app.quitting) return;
             if (c.status === "warn" || c.status === "fail") rows.push(c);
             app.onDoctorRow(c);
           },
         },
       ).then((run) => {
+        if (app.quitting) return;
         doctorMs = run.ms;
         app.onDoctorFinished(run.ms);
         if (opts.firstPrompt !== null) {

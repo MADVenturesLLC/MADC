@@ -806,7 +806,8 @@ describe("§3.4 production tier routing (runWitnessApp)", () => {
       firstPrompt: null,
       tty,
     });
-    await until(() => tty.chunks.length > 0, "first paint");
+    // Chunk 0 enters the alternate screen; chunk 1 is the first paint (after async startup git refresh, D-756 §2.3).
+    await until(() => tty.chunks.length >= 2, "first paint");
     assert.match(tty.text(), /madc 0\.0\.0/); // the tier-W startup box
     assert.doesNotMatch(out.text(), /line mode/);
     // Teardown: the app has no turns; dispose via the quit path.

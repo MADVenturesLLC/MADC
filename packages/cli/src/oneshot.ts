@@ -27,7 +27,7 @@ import {
 } from "./app/receipt.ts";
 import { glyphsFor, Style } from "./app/style.ts";
 import { decideTier } from "./app/tiers.ts";
-import type { Verdict } from "./app/verdict.ts";
+import { stripViolationPrefix } from "./app/tokyo.ts";
 import {
   classifyMessage,
   isDomainId,
@@ -702,9 +702,18 @@ export async function runOneShot(io: CliIO, opts: OneShotOptions): Promise<numbe
       );
     }
   }
+  // D-756 §3.3: three locals for the -p verdict line only (never in error, SessionOut, receipt or --json).
+  let afterTurnExitCode: number | null = null;
+  let afterTurnKillSignal: string | null = null;
+  let postCloseViolation = false;
   // Copilot r4107601276: a turn that completed but an engine that then exits non-zero or has to
   // be killed on close is an unexpected engine exit (exit 3), unless we signalled it ourselves.
   if (exit === EXIT.ok && signalExit === null && engineExit !== undefined && engineExit !== 0) {
+    if (engineExit === null) {
+      afterTurnKillSignal = client?.child.signalCode ?? null;
+    } else {
+      afterTurnExitCode = engineExit;
+    }
     fail(
       { exit: EXIT.engine, class: "engine" },
       null,
@@ -720,6 +729,7 @@ export async function runOneShot(io: CliIO, opts: OneShotOptions): Promise<numbe
   // Protocol violations override any turn/provider/session class (the pin makes them exit 3;
   // Copilot r4108455720); a signal exit still wins below.
   if (signalExit === null && client !== null && client.protocolViolations.length > 0) {
+    postCloseViolation = true;
     fail(
       { exit: EXIT.engine, class: "engine" },
       null,
@@ -738,9 +748,13 @@ export async function runOneShot(io: CliIO, opts: OneShotOptions): Promise<numbe
       if (cls.kind === "n4" && cls.malformedError) malformedResponse = true;
       if (firstHit === null) firstHit = violationMessage(cls);
     }
-    if (firstHit !== null) fail({ exit: EXIT.engine, class: "engine" }, null, firstHit);
+    if (firstHit !== null) {
+      postCloseViolation = true;
+      fail({ exit: EXIT.engine, class: "engine" }, null, firstHit);
+    }
   }
   if (signalExit === null && malformedItem) {
+    postCloseViolation = true;
     fail(
       { exit: EXIT.engine, class: "engine" },
       null,
@@ -750,6 +764,7 @@ export async function runOneShot(io: CliIO, opts: OneShotOptions): Promise<numbe
   // §3e E1: the malformed-response override (its own flag and message), directly after the
   // malformed-item override, so that message cannot replace this one.
   if (signalExit === null && malformedResponse) {
+    postCloseViolation = true;
     fail(
       { exit: EXIT.engine, class: "engine" },
       null,
@@ -759,6 +774,7 @@ export async function runOneShot(io: CliIO, opts: OneShotOptions): Promise<numbe
 
   // ---- session receipt: re-read and verify after the engine exited
   let session: SessionOut | null = null;
+  let sessionFailureKind: "torn-tail" | "integrity" | null = null;
   if (threadId !== null) {
     // §3e E17: a refused turn/start keeps "no turn was started"; a sent but unanswered or
     // check-failing one is UNKNOWN with its own reason.
@@ -768,7 +784,9 @@ export async function runOneShot(io: CliIO, opts: OneShotOptions): Promise<numbe
         : turnStartDisplay === "unknown-no-answer"
           ? "turn unknown (turn/start sent, no answer)"
           : "no turn was started";
-    session = verifyThread(opts.home, threadId, finalTurn?.id ?? null, noTurnReason);
+    const verified = verifyThread(opts.home, threadId, finalTurn?.id ?? null, noTurnReason);
+    session = verified.session;
+    sessionFailureKind = verified.failureKind;
     // CLI pin §4: a post-turn chain verify `failed` is exit 5. It outranks a turn failure (1) and
     // a provider failure (4) (Copilot r4109541743); protocol/engine (3) and signals still win.
     if (
@@ -855,9 +873,24 @@ export async function runOneShot(io: CliIO, opts: OneShotOptions): Promise<numbe
       exit,
     };
     if (tier.tier === "W" && io.stderrIsTTY) {
-      // One-line verdict instead of the retired card. The pinned receipt rows follow,
+      // One-line verdict instead of the retired card (D-756 §3.3). The pinned receipt rows follow,
       // with the same §6.2 spans tier A uses (bytes of the receipt itself unchanged).
-      const line = oneShotVerdictLine(oneShotVerdict(exit, session, finalTurn), session, style, g);
+      const line = oneShotVerdictLine(
+        {
+          exit,
+          session,
+          failureKind: sessionFailureKind,
+          finalTurn,
+          error,
+          idleTimedOut,
+          turnIdleMs,
+          afterTurnExitCode,
+          afterTurnKillSignal,
+          postCloseViolation,
+        },
+        style,
+        g,
+      );
       const clean = sanitizeReceiptData(data);
       const receipt = tier.depth === "none" ? receiptPlain(clean) : receiptTierA(clean);
       io.stderr.write(`${line}\n${receipt}`);
@@ -885,56 +918,131 @@ export async function runOneShot(io: CliIO, opts: OneShotOptions): Promise<numbe
   return exit;
 }
 
-/** One line, same weight as the chat verdict. No block art. Green only when verified. */
-function oneShotVerdictLine(
-  verdict: Verdict,
-  session: SessionOut | null,
+export type OneShotVerdictInput = {
+  readonly exit: number;
+  readonly session: SessionOut | null;
+  readonly failureKind: "torn-tail" | "integrity" | null;
+  readonly finalTurn: Turn | null;
+  readonly error: ErrorOut | null;
+  readonly idleTimedOut: boolean;
+  readonly turnIdleMs: number;
+  readonly afterTurnExitCode: number | null;
+  readonly afterTurnKillSignal: string | null;
+  readonly postCloseViolation: boolean;
+};
+
+/**
+ * One line, same weight as the chat verdict (D-507, D-508, D-756 §3.3, D-761, D-762, D-764, D-766).
+ * First match wins: rows 1, 2t, 2, 3, 4, 5, 6, 7, 8v, 8, 8k, 8z, 9. Green only when verified.
+ */
+export function oneShotVerdictLine(
+  input: OneShotVerdictInput,
   style: Style,
   g: ReturnType<typeof glyphsFor>,
 ): string {
+  const {
+    exit,
+    session,
+    failureKind,
+    finalTurn,
+    error,
+    idleTimedOut,
+    turnIdleMs,
+    afterTurnExitCode,
+    afterTurnKillSignal,
+    postCloseViolation,
+  } = input;
   const head = session?.headHash?.slice(0, 12) ?? "";
   const seq = session?.seq;
   let text: string;
   let role: "ok" | "err" | "warn" = "err";
   if (
-    verdict.kind === "completed" &&
+    exit === EXIT.ok &&
+    finalTurn?.status === "completed" &&
     session?.chain === "verified" &&
     seq !== null &&
+    seq !== undefined &&
     head !== ""
   ) {
+    // Row 1
     text = `${g.check} seq ${seq} · head ${head} · chain VERIFIED`;
     role = "ok";
+  } else if (session?.chain === "failed" && failureKind === "torn-tail") {
+    // Row 2t (D-761)
+    text = `${g.warn} torn tail at line ${session.line}: crash residue, not tamper`;
+    role = "warn";
   } else if (session?.chain === "failed") {
+    // Row 2
     text = `${g.cross} chain FAILED line ${session.line}: ${session.reason}`;
     role = "err";
-  } else if (verdict.kind === "unverified") {
+  } else if (exit === EXIT.ok) {
+    // Row 3
     const why = session?.chain === "unverified" ? session.reason : "UNVERIFIED";
     text =
-      seq !== null && head !== ""
+      seq !== null && seq !== undefined && head !== ""
         ? `${g.warn} seq ${seq} · head ${head} · UNVERIFIED: ${why}`
         : `${g.warn} UNVERIFIED: ${why}`;
     role = "warn";
-  } else if (verdict.kind === "exit") {
+  } else if (idleTimedOut) {
+    // Row 4 (SPEC:295)
+    text = `${g.cross} timeout: no engine message for ${turnIdleMs} ms`;
+    role = "err";
+  } else if (finalTurn?.status === "interrupted" && error?.class === "interrupted") {
+    // Row 5 (D-503, gated on error.class)
+    text = `${g.warn} interrupted`;
+    role = "warn";
+  } else if (
+    error !== null &&
+    (error.class === "turn" ||
+      error.class === "provider" ||
+      error.class === "session" ||
+      error.class === "usage")
+  ) {
+    // Row 6 (SPEC:299-300, D-507, D-508)
+    const code = error.code === null ? "" : ` ${error.code}`;
+    text = `${g.cross} error${code} ${stripControls(error.message)}`;
+    role = "err";
+  } else if (error?.class === "engine" && (session === null || session.chain !== "verified")) {
+    // Row 7 (SPEC:294, SPEC:298)
     text = `${g.cross} engine exited · turn not recorded as ended`;
     role = "err";
+  } else if (error?.class === "engine" && session?.chain === "verified" && postCloseViolation) {
+    // Row 8v (Iris I-10b, SPEC:525, SPEC:528, D-764, D-766)
+    const msg = stripControls(stripViolationPrefix(error.message));
+    text = `${g.cross} protocol violation after the turn ended: ${msg}`;
+    role = "err";
+  } else if (
+    error?.class === "engine" &&
+    session?.chain === "verified" &&
+    afterTurnExitCode !== null &&
+    !postCloseViolation
+  ) {
+    // Row 8 (Iris I-2a, SPEC:508, D-762)
+    text = `${g.cross} engine exited after the turn ended · code ${afterTurnExitCode}`;
+    role = "err";
+  } else if (
+    error?.class === "engine" &&
+    session?.chain === "verified" &&
+    !postCloseViolation &&
+    afterTurnKillSignal !== null
+  ) {
+    // Row 8k (Iris I-10a, SPEC:524, D-764)
+    text = `${g.cross} engine killed after the turn ended · ${afterTurnKillSignal}`;
+    role = "err";
+  } else if (error?.class === "engine" && session?.chain === "verified") {
+    // Row 8z (defensive SPEC §6.2 error shape)
+    text = `${g.cross} error ${stripControls(error.message)}`;
+    role = "err";
+  } else if (error?.class === "interrupted") {
+    // Row 9 (Iris I-2b, SPEC:509, D-762)
+    const sig = exit === EXIT.sigterm ? "SIGTERM" : "SIGINT";
+    text = `${g.warn} interrupted (${sig})`;
+    role = "warn";
   } else {
-    text = `${g.cross} chain FAILED`;
+    text = `${g.cross} error${error === null ? "" : ` ${stripControls(error.message)}`}`;
     role = "err";
   }
   return style.role(role, text);
-}
-
-/** §6.1 verdict rule: COMPLETED only on chain VERIFIED + exit 0; FAILED for turn/chain failure;
- * EXIT n otherwise; UNVERIFIED exit 0 draws the warn title with no big art. */
-function oneShotVerdict(exit: number, session: SessionOut | null, turn: Turn | null): Verdict {
-  if (exit === EXIT.ok) {
-    if (session?.chain === "verified" && turn !== null && turn.status === "completed") {
-      return { kind: "completed" };
-    }
-    return { kind: "unverified" };
-  }
-  if (turn?.status === "failed" || session?.chain === "failed") return { kind: "failed" };
-  return { kind: "exit", code: exit };
 }
 
 function errorMessage(err: unknown): string {
@@ -961,17 +1069,21 @@ export function statusPill(text: string, io: CliIO): string {
   return text;
 }
 
-/** Read-only re-read + verify of `sessions/<threadId>.jsonl` (CLI pin §2 `session` line). */
+/** Read-only re-read + verify of `sessions/<threadId>.jsonl` (CLI pin §2 `session` line; D-761 §3.6). */
 function verifyThread(
   home: string,
   threadId: string,
   turnId: string | null,
   noTurnReason: string,
-): SessionOut {
+): { session: SessionOut; failureKind: "torn-tail" | "integrity" | null } {
   const path = join(home, "sessions", `${threadId}.jsonl`);
   const v = verifySessionFile(path, threadId, {}, home);
-  if (!v.ok)
-    return { path, seq: null, headHash: null, chain: "failed", line: v.line, reason: v.reason };
+  if (!v.ok) {
+    return {
+      session: { path, seq: null, headHash: null, chain: "failed", line: v.line, reason: v.reason },
+      failureKind: v.kind,
+    };
+  }
   const last = v.events[v.events.length - 1];
   const seq = last?.seq ?? 0;
   let lastEnd: string | null = null;
@@ -979,18 +1091,27 @@ function verifyThread(
     if (e.type === "turn.end") lastEnd = String((e.payload as { turnId?: unknown }).turnId);
   }
   if (turnId === null) {
-    return { path, seq, headHash: v.lastHash, chain: "unverified", reason: noTurnReason };
+    return {
+      session: { path, seq, headHash: v.lastHash, chain: "unverified", reason: noTurnReason },
+      failureKind: null,
+    };
   }
   if (lastEnd !== turnId) {
     return {
-      path,
-      seq,
-      headHash: v.lastHash,
-      chain: "unverified",
-      reason: "the chain's last turn.end does not name this turn",
+      session: {
+        path,
+        seq,
+        headHash: v.lastHash,
+        chain: "unverified",
+        reason: "the chain's last turn.end does not name this turn",
+      },
+      failureKind: null,
     };
   }
-  return { path, seq, headHash: v.lastHash, chain: "verified" };
+  return {
+    session: { path, seq, headHash: v.lastHash, chain: "verified" },
+    failureKind: null,
+  };
 }
 
 // The pinned receipt rows moved to `app/receipt.ts` (shared with the app's exit receipt and

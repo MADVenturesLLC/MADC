@@ -14,13 +14,13 @@ import type { CliIO } from "../io.ts";
 import { RecordingOut, VirtualTty } from "../testing/virtual-tty.ts";
 import { WitnessApp } from "./app.ts";
 import type { BannerData } from "./frames.ts";
+import { readGitSnapshot } from "./git-snapshot.ts";
 import type { TurnRecord } from "./state.ts";
 import { glyphsFor, Style } from "./style.ts";
 import {
   doctorCommandStarts,
   gitPanelRows,
   modelSlot,
-  readGitPanelNow,
   renderTokyoFrame,
   verdictOf,
 } from "./tokyo.ts";
@@ -221,10 +221,10 @@ describe("Tokyo Night honesty guards", () => {
     assert.ok(!tool.includes(GREEN));
   });
 
-  it("a folder that is not a repo keeps the git panel and says so", () => {
+  it("a folder that is not a repo keeps the git panel and says so", async () => {
     const dir = mkdtempSync(join(tmpdir(), "madc-not-repo-"));
     try {
-      const snap = readGitPanelNow(dir);
+      const snap = await readGitSnapshot(dir);
       assert.equal(snap.kind, "not-repo");
       const rows = gitPanelRows(snap, g).map((parts) => parts.map((p) => p.text).join(""));
       assert.equal(rows.length, 7);
